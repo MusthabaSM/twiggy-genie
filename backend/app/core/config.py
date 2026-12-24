@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -119,7 +120,19 @@ class Settings(BaseSettings):
     db_connect_timeout: int = Field(default=10, ge=1, le=60)
     db_echo: bool = False
 
+    # Commerce ETA defaults (all-inclusive pricing: zero fees/tax, no dispatch buffer).
+    delivery_speed_kmh: float = Field(default=25.0, gt=0, allow_inf_nan=False)
+    delivery_road_factor: float = Field(default=1.3, ge=1.0, allow_inf_nan=False)
+
     dataset_dir: str = "data/twiggy_genie_v1"
+
+    # Auth, eval token, rate limiting, and MCP path settings.
+    auth_token_ttl_hours: int = Field(default=72, ge=1, le=720)
+    eval_token_ttl_hours: int = Field(default=24, ge=1, le=720)
+    eval_default_budget: Decimal | None = Field(default=None, ge=0)
+    auth_rate_limit_per_minute: int = Field(default=60, ge=0, le=10000)
+    eval_token_rate_limit_per_minute: int = Field(default=120, ge=0, le=10000)
+    mcp_path: str = "/mcp"
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -149,6 +162,13 @@ class Settings(BaseSettings):
                 return [str(item).strip() for item in parsed if str(item).strip()]
             return [item.strip() for item in stripped.split(",") if item.strip()]
         raise ValueError("CORS_ALLOWED_ORIGINS must be a comma-separated string or list.")
+
+    @field_validator("eval_default_budget", mode="before")
+    @classmethod
+    def _parse_optional_budget(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("database_url", mode="before")
     @classmethod

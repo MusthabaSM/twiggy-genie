@@ -1,0 +1,14 @@
+# Prevent accidental local artifacts or secrets from being uploaded via Vercel CLI.
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.sqlite
+*.sqlite3

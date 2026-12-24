@@ -25,13 +25,15 @@
 - **Consent Verification Limit (Explicitly Documented):** Server can cryptographically/statefully prove that `preview_order` ran, the cart/address/total did not drift, TTL did not expire, and `extra_approval_confirmed=true` was supplied. It **cannot** independently prove human intent for arbitrary external MCP clients calling both tools directly. Inside Genie's web UI, placement/extra-approval requests are gated behind explicit user action (button or affirmative user turn), never model self-assertion.
 
 ### ADR-003: ETA Formula, Travel Speed & City Fallback Coordinates
-- **Status:** Proposed (confirm coordinate ranges once dataset is inspected)
+- **Status:** Accepted (Phase 2.6A — **C + T2** policy adopted by owner)
 - **Context:** ETA must combine prep time and distance-based travel from restaurant coordinates to user address, including eval profiles that only specify `city`.
 - **Decision:**
-  - Distance: Haversine great-circle distance × **1.3** road-tortuosity factor.
-  - Average urban delivery speed: **25 km/h** (configurable via `DELIVERY_SPEED_KMH`).
-  - Multi-item prep rule: `max(dish.prep_time_minutes for dish in cart) + 2 * max(0, total_item_qty - 1)` capped at `+20` min (kitchen cooks dishes in parallel with small batch overhead).
-  - Dispatch buffer: **5 minutes**.
+  - Distance: spherical Haversine great-circle distance (Earth radius `6,371 km`) × **`1.3`** road factor (`DELIVERY_ROAD_FACTOR`, finite, `>= 1`).
+  - Average simulated delivery speed: **`25 km/h`** (`DELIVERY_SPEED_KMH`, finite, `> 0`).
+  - Travel minutes: `ceil(road_km * 60 / speed_kmh)`.
+  - Multi-item / multi-portion prep rule: `prep_minutes + min(20, 2 * (quantity - 1))` (for single-dish search preview; multi-item cart prep follows parallel-kitchen batch rule).
+  - **No dispatch buffer.** *(Superseded historical assumption: the earlier Phase 0 `5-minute` dispatch buffer from A + T0 is **superseded**.)*
+  - Zero-distance ETA equals preparation time.
   - **City-only fallback coordinates (implemented in Phase 1.5 — `backend/app/core/locations.py`):** Immutable `MappingProxyType` holding dataset-derived mean restaurant coordinates rounded to 4 decimals (20 restaurants per city in `data/twiggy_genie_v1/restaurants.json`):
     - `Bengaluru`: `(12.9680, 77.5871)`
     - `Chennai`: `(13.0689, 80.2747)`
@@ -41,21 +43,20 @@
     - `Pune`: `(18.5116, 73.8745)`
     - Unsupported/empty city raises explicit `ValueError` (never silently substitutes another city); explicit `lat`/`lng` must be paired and within WGS-84 bounds.
 
-### ADR-004: Fee & Tax Policy
-- **Status:** Proposed
-- **Context:** Cart and preview need deterministic server-side totals.
-- **Decision:**
-  - `subtotal` = sum(`canonical_dish_price × quantity`) using `Decimal` arithmetic rounded half-up to 2 decimal places.
-  - `delivery_fee` = ₹29 base + ₹6/km beyond 2 km (capped at ₹99); configurable via env/constants. (Optionally free delivery above a threshold — keep simple and deterministic: no surprise promo math.)
-  - `platform_fee` = ₹5 flat simulated fee.
-  - `tax` = 5% GST on `subtotal` (restaurant food simulation).
-  - `total` = `subtotal + delivery_fee + platform_fee + tax`.
-  - Document exact breakdown in `preview_order` and `view_cart` so budget checks are 100% transparent.
+### ADR-004: Fee & Tax Policy (All-Inclusive Pricing)
+- **Status:** Accepted (Phase 2.6A — **C + T2** policy adopted by owner)
+- **Context:** The original dataset provides menu prices with no organizer fee schedule; Phase 2.5B feasibility analysis ([docs/SEARCH_FEASIBILITY.md](SEARCH_FEASIBILITY.md)) showed that adding unrequested distance delivery fees caused zero Bengaluru matches under the ₹300 / 30-min Intent 1 profile.
+- **Decision (Adopted Policy C):**
+  - Original catalogue unit prices are **all-inclusive** simulated payable prices, computed in exact `Decimal` INR (2 decimal places).
+  - Line total = `unit_price × positive_integer_quantity`.
+  - Payable `total` = sum of line totals (no discounts).
+  - Separate `delivery_fee = Decimal("0.00")`, `platform_fee = Decimal("0.00")`, and `tax = Decimal("0.00")`.
+- **Superseded Historical Assumption (A + T0):** The earlier Phase 0 proposal (`₹29 base + ₹6/km beyond 2 km capped at ₹99` delivery fee, `₹5` platform fee, and `5%` GST) is **superseded** and must not be reintroduced in search, cart, preview, or checkout.
 
 ### ADR-005: Exact Budget Boundary Semantics
-- **Status:** Proposed
+- **Status:** Accepted (updated Phase 2.6A)
 - **Context:** Brief requires enforcing budget constraints and never silently loosening them.
-- **Decision:** Compare **`grand_total <= budget`** (inclusive of fees and tax, since users think in final payable amount). If `total > budget`, reject `add_to_cart` and `preview_order`/`place_order` with structured error `BUDGET_EXCEEDED` including `projected_total`, `budget`, and `over_by` so Genie can propose cheaper valid alternatives without loosening the budget.
+- **Decision:** Compare **`total <= effective_budget`** (exact `Decimal` all-inclusive payable amount, where `effective_budget` is the tighter of profile and requested caps, or `None` only when both are absent). For literal phrasing like "under ₹300", callers/Genie use `strict_under(Decimal("300.00"))` → inclusive `₹299.99` (under `₹0` is infeasible). If `total > budget`, reject write paths with `BUDGET_EXCEEDED` without loosening constraints.
 
 ### ADR-006: Diet Mapping, Allergen Strictness & Spice Levels
 - **Status:** Accepted (dataset baseline updated from [docs/DATASET_AUDIT.md](DATASET_AUDIT.md); confirm `eggetarian` policy before Phase 3)

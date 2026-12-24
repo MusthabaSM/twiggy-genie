@@ -40,13 +40,18 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
   3. Shared Pydantic contracts match reserved MCP tool names and API endpoints verbatim.
 
 ### Phase 2: Auth, Remote `/mcp` Vertical Slice & Early Smoke Test
-**Goal**: Ship real signup/login/profile, `POST /api/eval/token` creating fresh isolated users, bearer-authenticated Streamable HTTP `/mcp` with one working tool (`search_restaurants`), and deploy an early smoke test to a public HTTPS URL.
-**Depends on**: Phase 1
+**Goal**: Ship real signup/login/profile, `POST /api/eval/token` creating fresh isolated users, bearer-authenticated Streamable HTTP `/mcp` with one working tool (`search_restaurants`), Vercel deployment readiness (primary target; Docker optional), and deploy an early smoke test to a public HTTPS URL.
+**Depends on**: Phase 1 & 1.5
 **Requirements**: [AUTH-01, AUTH-02, AUTH-03, AUTH-04, MCP-01, ENG-02]
 **Success Criteria**:
   1. `POST /api/eval/token` creates distinct users per call and tokens authenticate both `/api/*` and `/mcp`.
   2. Two-user isolation tests prove user A cannot read/modify user B's cart, confirmations, or orders.
-  3. Public HTTPS smoke URL responds to `/health`, `/api/eval/token`, and remote Streamable HTTP `/mcp` initialize + tool call.
+  3. Public HTTPS smoke URL responds to `/health`, `/ready`, `/api/eval/token`, and remote Streamable HTTP `/mcp` initialize + tool call.
+**Plans**: 2 plans
+
+Plans:
+- [x] `02-01`: Signup/login/logout/profile, `POST /api/eval/token`, hashed bearer auth, and two-user isolation tests (+ Phase 2A.1 Neon PG verification)
+- [ ] `02-02`: Streamable HTTP `/mcp` vertical slice (`search_restaurants`) + C+T2 pricing/ETA + Vercel readiness + CodeRabbit `5/5` *(local gate done, `168/168`)*; **pending:** public Vercel HTTPS smoke test
 
 ### Phase 3: Safe Commerce, Cart, Confirmation & Guardrails
 **Goal**: Complete catalog search/filtering, ETA computation, closed-shop checks, cart operations, atomic single-use confirmation binding, ₹2,000/₹2,001 extra approval, diet/allergen/budget enforcement, and untrusted-data injection defense.
@@ -54,7 +59,7 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
 **Requirements**: [COMM-02, COMM-03, COMM-04, COMM-05, MCP-03, MCP-04, GRD-01, GRD-02, GRD-03, GRD-04, GRD-05]
 **Success Criteria**:
   1. Closed restaurants and diet/allergen/budget violations are blocked on both `add_to_cart` and checkout recheck.
-  2. `place_order` atomically rejects missing, invalid, expired, reused, wrong-user, or stale-cart confirmation IDs.
+  2. Every cart-item mutation (add, update quantity, remove) atomically increments `Cart.version` inside the same transaction, invalidating prior confirmations; `place_order` atomically rejects missing, invalid, expired, reused, wrong-user, or stale-cart confirmation IDs.
   3. Orders at ₹2,000 succeed with normal confirmation; orders at ₹2,001 require explicit extra approval flag/step.
 
 ### Phase 4: Order Lifecycle & All 8 MCP Tools
@@ -99,7 +104,7 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
 | 0.5. Repository Preparation | 1/1 | Complete | 2026-12-24 |
 | 1. Foundation, Schema & Seed Pipeline | 2/2 (01-01 + Codex DB/seed done) | Complete | 2026-12-24 |
 | 1.5. Integration Review Fixes & Branch Push | 1/1 | Complete | 2026-12-24 |
-| 2. Auth, Remote `/mcp` Vertical Slice & Early Smoke Test | 0/TBD | Not started | - |
+| 2. Auth, Remote `/mcp` Vertical Slice & Early Smoke Test | 1/2 (local gate `168/168` + CodeRabbit done; deploy pending) | In progress | - |
 | 3. Safe Commerce, Cart, Confirmation & Guardrails | 0/TBD | Not started | - |
 | 4. Order Lifecycle & All 8 MCP Tools | 0/TBD | Not started | - |
 | 5. Genie Agent, SSE Streaming & React UI | 0/TBD | Not started | - |

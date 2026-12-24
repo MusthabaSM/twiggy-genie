@@ -251,3 +251,25 @@ def test_cors_allows_configured_origin_and_blocks_unknown(client: TestClient) ->
         },
     )
     assert bad_resp.headers.get("access-control-allow-origin") != "https://evil.invalid"
+
+
+def test_startup_log_never_includes_database_url(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    import app.main as main_module
+
+    # Preserve pytest's caplog handler (configure_logging replaces root handlers).
+    monkeypatch.setattr(main_module, "configure_logging", lambda _level: None)
+    app = create_app()
+    with caplog.at_level(logging.INFO, logger="app.main"), TestClient(app):
+        pass
+
+    text_logs = caplog.text.lower()
+    assert "database_configured=" in text_logs
+    assert "postgresql" not in text_logs
+    assert "sqlite" not in text_logs
+    start_line = next(line for line in caplog.text.splitlines() if "Starting " in line)
+    assert "://" not in start_line

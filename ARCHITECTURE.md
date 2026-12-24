@@ -1,7 +1,7 @@
 # Twiggy Genie — Architecture
 
-**Status:** Phase 1 & 1.5 database and FastAPI foundation implemented (Alembic `0001_commerce` — 14 application tables); auth/MCP/commerce/agent/UI layers remain planned.
-**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/PHASE_1_REVIEW.md](docs/PHASE_1_REVIEW.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
+**Status:** Phase 2.6B local quality gate complete (`0001_commerce` 14 tables, auth/profile/eval token, `GET /api/restaurants`, stateless `/mcp` with `search_restaurants`, adopted **C + T2** all-inclusive pricing & road-only ETA, Vercel host/pool readiness, `168/168` tests). Remaining 7 MCP tools, cart/checkout, agent, UI, and public deployment are pending.
+**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/MCP.md](docs/MCP.md), [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ---
 
@@ -150,9 +150,9 @@ erDiagram
         int cart_version
         text delivery_address
         numeric subtotal
-        numeric delivery_fee
-        numeric platform_fee
-        numeric tax
+        numeric delivery_fee "0.00 under C+T2"
+        numeric platform_fee "0.00 under C+T2"
+        numeric tax "0.00 under C+T2"
         numeric total
         boolean requires_extra_approval "total > 2000"
         timestamptz expires_at
@@ -227,16 +227,20 @@ sequenceDiagram
 
 ## 4. MCP Integration & Guardrail Boundary
 
-- **Transport:** Official Python MCP SDK serving **Streamable HTTP** at exact path `/mcp` (no trailing-slash redirect).
-- **Tools (8 exact names, typed Pydantic-derived JSON input & output schemas):**
-  1. `search_restaurants`
-  2. `get_menu`
-  3. `add_to_cart`
-  4. `view_cart`
-  5. `preview_order`
-  6. `place_order`
-  7. `track_order`
-  8. `cancel_order`
+- **Transport:** Official Python MCP SDK (`mcp==1.30.0`) serving **stateless Streamable HTTP** (`stateless=True, json_response=True`) at exact path `/mcp` via `_ExactPathASGIRoute`. Trailing-slash `/mcp/` returns an intentional JSON `404` (no `307` redirect); `/mcp/mcp` returns `404`.
+- **Host/origin protection (Vercel-ready):** DNS-rebinding protection remains enabled (`enable_dns_rebinding_protection=True`). Only loopback hosts, non-wildcard `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, strictly validated Vercel system hostnames (`VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`, `VERCEL_URL`), and optional `MCP_ALLOWED_HOSTS` are trusted (never incoming request headers or wildcards).
+- **Adopted C + T2 pricing & ETA:** Catalogue prices are all-inclusive (`Decimal` INR, `delivery_fee = platform_fee = tax = 0.00`); ETA = `prep_minutes + min(20, 2 * (quantity - 1)) + ceil(haversine_km * 1.3 * 60 / 25)` with no dispatch buffer (`DELIVERY_ROAD_FACTOR=1.3`, `DELIVERY_SPEED_KMH=25`). Earlier A + T0 fee/tax and 5-min dispatch assumptions are superseded (see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md)).
+- **Shared REST parity:** `GET /api/restaurants` (registered in `app.main`) delegates to the exact same `search_restaurants` service and `get_current_user` bearer auth as `/mcp`.
+- **Startup logging hygiene:** Application startup logs emit `database_configured=<bool>` only — zero database URLs (even sanitized).
+- **Tools (1 of 8 implemented; 7 remaining in Phases 3–4):**
+  1. `search_restaurants` *(implemented & verified locally + dev Neon loopback)*
+  2. `get_menu` *(planned)*
+  3. `add_to_cart` *(planned)*
+  4. `view_cart` *(planned)*
+  5. `preview_order` *(planned)*
+  6. `place_order` *(planned)*
+  7. `track_order` *(planned)*
+  8. `cancel_order` *(planned)*
 - **Single write path:** Genie invokes these exact same tools through the MCP client using the authenticated user's bearer token. It never imports commerce write models directly.
 - **Deterministic server-side enforcement:**
   - `add_to_cart`: checks open shop, diet (`veg`, `jain` using explicit Jain flag, `eggetarian`, `nonveg`), independent allergen intersection, and projected budget (`total <= budget`). Increments `carts.version`.

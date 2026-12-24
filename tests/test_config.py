@@ -179,3 +179,98 @@ def test_resolve_coordinates_explicit_fallback_and_validation() -> None:
 
     with pytest.raises(ValueError, match="outside valid"):
         resolve_coordinates("Mumbai", lat=95.0, lng=72.8777)
+
+
+def test_serverless_pool_configuration_values() -> None:
+    cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://demo_user:demo_pass@ep-demo.neon.tech/neondb?sslmode=require",
+        DB_POOL_SIZE=1,
+        DB_MAX_OVERFLOW=2,
+        DB_POOL_RECYCLE=180,
+        DB_POOL_PRE_PING=True,
+        DB_CONNECT_TIMEOUT=10,
+    )
+    assert cfg.db_pool_size == 1
+    assert cfg.db_max_overflow == 2
+    assert cfg.db_pool_recycle == 180
+    assert cfg.db_pool_pre_ping is True
+    assert cfg.db_connect_timeout == 10
+
+    from app.db.session import create_db_engine
+
+    pg_engine = create_db_engine(
+        cfg.database_url,
+        pool_size=cfg.db_pool_size,
+        max_overflow=cfg.db_max_overflow,
+        pool_recycle=cfg.db_pool_recycle,
+        pool_pre_ping=cfg.db_pool_pre_ping,
+        connect_timeout=cfg.db_connect_timeout,
+    )
+    try:
+        assert pg_engine.dialect.name == "postgresql"
+        assert pg_engine.dialect.driver == "psycopg"
+        assert pg_engine.pool.size() == 1
+        assert pg_engine.pool._max_overflow == 2
+        assert pg_engine.pool._recycle == 180
+        assert pg_engine.pool._pre_ping is True
+    finally:
+        pg_engine.dispose()
+
+
+def test_mcp_transport_security_supports_vercel_hosts_and_rejects_wildcards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.mcp_server.server import transport_security
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "Twiggy-Genie.vercel.app")
+    monkeypatch.setenv("VERCEL_BRANCH_URL", "twiggy-genie-git-auth-mcp.vercel.app")
+    monkeypatch.setenv("VERCEL_URL", "twiggy-genie-abc123.vercel.app")
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "custom-mcp.example.org, second.example.org")
+
+    sec = transport_security()
+    assert sec.enable_dns_rebinding_protection is True
+    assert "localhost" in sec.allowed_hosts
+    assert "127.0.0.1:*" in sec.allowed_hosts
+    assert "api.example.com" in sec.allowed_hosts
+    assert "twiggy-genie.vercel.app" in sec.allowed_hosts
+    assert "twiggy-genie-git-auth-mcp.vercel.app" in sec.allowed_hosts
+    assert "twiggy-genie-abc123.vercel.app" in sec.allowed_hosts
+    assert "custom-mcp.example.org" in sec.allowed_hosts
+    assert "second.example.org" in sec.allowed_hosts
+    assert "https://twiggy-genie.vercel.app" in sec.allowed_origins
+    assert all("*" not in origin for origin in sec.allowed_origins)
+
+    for bad_env, bad_val in (
+        ("VERCEL_URL", "*.vercel.app"),
+        ("VERCEL_URL", "https://twiggy.vercel.app"),
+        ("VERCEL_URL", "twiggy.vercel.app/path"),
+        ("MCP_ALLOWED_HOSTS", "user@twiggy.example"),
+        ("MCP_ALLOWED_HOSTS", "bad host.example"),
+    ):
+        monkeypatch.setenv(bad_env, bad_val)
+        with pytest.raises(ValueError):
+            transport_security()
+        monkeypatch.delenv(bad_env, raising=False)
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://user:pass@twiggy.example")
+    with pytest.raises(ValueError, match="without credentials"):
+        transport_security()
+
+
+def test_eval_default_budget_accepts_empty_string_and_decimal() -> None:
+    from decimal import Decimal
+
+    empty_cfg = Settings(_env_file=None, EVAL_DEFAULT_BUDGET="")
+    assert empty_cfg.eval_default_budget is None
+
+    whitespace_cfg = Settings(_env_file=None, EVAL_DEFAULT_BUDGET="   ")
+    assert whitespace_cfg.eval_default_budget is None
+
+    set_cfg = Settings(_env_file=None, EVAL_DEFAULT_BUDGET="500.00")
+    assert set_cfg.eval_default_budget == Decimal("500.00")
+
+    speed_cfg = Settings(_env_file=None)
+    assert speed_cfg.delivery_speed_kmh == 25.0
+    assert speed_cfg.delivery_road_factor == 1.3

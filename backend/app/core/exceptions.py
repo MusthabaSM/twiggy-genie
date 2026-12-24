@@ -27,12 +27,14 @@ class AppError(Exception):
         code: str = "BAD_REQUEST",
         message: str = "Request could not be processed.",
         details: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details
+        self.headers = headers
 
 
 def resolve_request_id(request: Request) -> str:
@@ -104,6 +106,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             code=exc.code,
             message=exc.message,
             details=exc.details,
+            headers=exc.headers,
         )
 
     @app.exception_handler(StarletteHTTPException)
