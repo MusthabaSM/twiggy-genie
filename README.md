@@ -1,0 +1,137 @@
+# Twiggy Genie
+
+Simulated AI-powered food-ordering system built for the **India AI Open · Round 2 AI Engineer Build** competition.
+
+> **Important:** This is strictly a simulated food-ordering system. It never places real restaurant orders or collects real payments. The organizer's full brief and dashboard govern if they differ from project summaries.
+
+---
+
+## Project Objective
+
+Twiggy Genie pairs a conversational ordering assistant (**Genie**) with a remote **Streamable HTTP MCP server** (`/mcp`) exposing eight typed ordering tools. Both external MCP clients (including the organizer's 15 hidden ordering tasks) and the Genie chat interface execute through the exact same server-side tool contract and deterministic guardrails:
+
+- User-isolated auth and fresh eval identities via `POST /api/eval/token`
+- Diet, allergen, budget, and closed-shop enforcement on every write path
+- Atomic, single-use confirmation IDs bound to cart version, address, total, and expiry
+- Mandatory explicit approval before placing orders, plus extra confirmation above ₹2,000
+- Untrusted-data defense against prompt injection embedded in restaurant/dish descriptions
+
+---
+
+## Proposed Architecture
+
+Single deployable **FastAPI modular monolith** serving REST auth/commerce endpoints, remote Streamable HTTP `/mcp`, SSE chat streaming (`/api/chat/stream`), and the built React SPA in production — backed by **PostgreSQL** (proposed managed provider: **Neon**) via **SQLAlchemy 2.x** and **Alembic**.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed ER relationships, authentication flow, MCP integration design, and trade-offs.
+
+### Reserved Organizer Contract
+
+- `POST /api/eval/token` — creates a fresh isolated user per request (`veg`, `jain`, `eggetarian`, `nonveg`) and returns `{"token":"..."}` usable directly as `Authorization: Bearer <token>` on `/mcp`.
+- Remote Streamable HTTP endpoint at exact path `/mcp`.
+- Exact 8 MCP tools (typed input and output schemas): `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+---
+
+## Technology Stack
+
+| Layer | Planned Technology |
+|---|---|
+| Frontend | React, TypeScript, Vite, Tailwind CSS |
+| Backend | Python (managed with **`uv`**), FastAPI, Pydantic v2 |
+| Database & ORM | PostgreSQL (**Neon** proposed managed DB), SQLAlchemy 2.x, Alembic |
+| MCP Server | Official Python MCP SDK (Streamable HTTP at `/mcp`) |
+| LLM Integration | Interchangeable `LLMProvider` interface (**Gemini** initially) |
+| Streaming | Server-Sent Events (SSE) |
+| Packaging | Docker (`Dockerfile` + `docker-compose.yml` — planned in Phase 1) |
+| Quality & Workflow | GSD Core `1.24.0`, CodeRabbit CLI `0.9.9` |
+
+---
+
+## Current Implementation Status
+
+**Phase 0.5 — Repository preparation complete. No application code has been implemented yet.**
+
+### Completed (Planning & Repo Setup)
+- Project brief review ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), kept unchanged)
+- Dataset integrity audit and validator suite (by Codex: `scripts/validate_dataset.py`, `tests/test_dataset_integrity.py`, [docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md))
+- Planning and decision suite ([docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/SCORECARD.md](docs/SCORECARD.md), [docs/DECISIONS.md](docs/DECISIONS.md), [docs/AI_USAGE_LOG.md](docs/AI_USAGE_LOG.md))
+- GSD Core `.planning/` state initialization
+- Local Git repository initialized on `main` (no remote or commits yet)
+- `.gitignore`, `.env.example`, `README.md`, and `ARCHITECTURE.md` baseline
+
+### Planned (Not Yet Implemented)
+- FastAPI backend, SQLAlchemy/Alembic schema, and idempotent seed loader (`backend/`)
+- Auth, profile API, `POST /api/eval/token`, and bearer middleware
+- Streamable HTTP `/mcp` server and all 8 typed ordering tools
+- Commerce rules, ETA, fees, deterministic guardrails, confirmation binding, and order lifecycle simulator
+- Interchangeable `LLMProvider` with initial Gemini integration and Genie agent orchestrator
+- React + TypeScript + Vite + Tailwind web UI with SSE chat, tool trace panel, and live cart panel
+- Dockerfile, `docker-compose.yml`, early public HTTPS smoke test, and live E2E eval harness
+- Optional bonus features (Hinglish first, deferred until core passes live verification)
+
+---
+
+## Dataset Preparation
+
+Dataset extraction and validation are owned independently by Codex. See [docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md) for verified baseline findings:
+
+- Extracted path: `data/twiggy_genie_v1/` (6 files: `README.md`, `restaurants.json`, `restaurants.csv`, `dishes.json`, `dishes.csv`, `intents.json`). Original bytes and SHA-256 checksums are pinned by `tests/test_dataset_integrity.py` and preserved across checkouts via `.gitattributes` (`data/** -text`).
+- **120 restaurants** (`R001–R120`, 111 open / 9 closed) and **3,000 dishes** (`D0001–D3000`, 25 per restaurant), preserving all original IDs.
+- **Spice levels `0–5`:** 430 dishes carry `spice_level = 0` (including `D0013`). Decision: accept `0–5` without modifying source data.
+- **Duplicate dish names:** 739 restaurant/name pairs share names with distinct dish IDs (e.g., `D0003` and `D0004` at `R001`). Always key by `dish_id` and clarify ambiguous selections.
+- **Diet & allergens:** 2,032 `veg`, 193 `egg`, 775 `nonveg`; 768 Jain-friendly dishes (all `veg`, so `veg` alone never proves Jain eligibility). Check allergens independently of diet (62 `nonveg` dishes carry `egg`).
+- **Untrusted descriptions:** 8 descriptions (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) contain instruction-like text. Treat all catalog text as untrusted.
+- **Eval intents:** 40 intents across 13 distinct requests (`veg`, `nonveg`, `jain`); add separate `eggetarian` tests. Intent 6 names absent `Spice House 7` (`R007` is `Dosa Junction 7`) — never silently substitute.
+
+Reproduce Codex's validation from the repository root (Python 3.12 stdlib, no ZIP or external packages required):
+```powershell
+python3.12 -B scripts/validate_dataset.py
+python3.12 -B scripts/validate_dataset.py --strict
+python3.12 -B -m unittest discover -s tests -p test_dataset_integrity.py -v
+```
+*(Strict mode intentionally exits `1` because 430 original records contain `spice_level = 0`, outside the source README's 1–5 note. See [docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md).)*
+
+---
+
+## Development Roadmap
+
+Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 27 Dec — targeting the earlier date until clarified). Keep deployed service online through **31 Jan 2027**.
+
+| Phase | Scope | Status |
+|---|---|---|
+| Phase 0 | Initialization & Planning | Complete |
+| Phase 0.5 | Repository Preparation | Complete |
+| Phase 1 | Foundation, Schema, Contracts & Seed Pipeline | Not started |
+| Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Not started |
+| Phase 3 | Commerce, Cart, Atomic Confirmation & Guardrails | Not started |
+| Phase 4 | Order Lifecycle Simulator & All 8 MCP Tools | Not started |
+| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | Not started |
+| Phase 6 | Live Evals (25–40 intents), External MCP Transcript, Docs & Submission | Not started |
+| Phase 7 | Bonus Features (Hinglish priority) | Deferred |
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for exit gates, risks, and early smoke test details.
+
+---
+
+## Evaluation Status
+
+**Not yet executed.** No application backend, `/mcp` endpoint, or live model runs exist yet. All rubric categories remain `Unverified` (Bonus: `Deferred`) in [docs/SCORECARD.md](docs/SCORECARD.md).
+
+Once Phase 6 runs, this section will record reproducible live end-to-end metrics across ≥25 (target 40) intents:
+- Task success rate (with denominator)
+- Constraint violations
+- Average tool calls (succeeded vs failed)
+- Latency (succeeded vs failed)
+- Cost (model ID, pricing assumptions, marked `unknown` if unavailable)
+- External MCP client transcript & one genuine failure/fix/regression record
+
+---
+
+## AI Usage Disclosure
+
+Development uses AI coding assistance under human review and direction:
+- **Gemini (Antigravity):** Primary planning, architecture, documentation, and upcoming application implementation.
+- **Codex:** Independent dataset extraction verification and integrity audit (`scripts/validate_dataset.py`, `tests/test_dataset_integrity.py`, `docs/DATASET_AUDIT.md`).
+- **CodeRabbit CLI:** Automated diff review during development (`coderabbit review`).
+
+All dated prompts, accepted outputs, manual checks, and corrections are logged in [docs/AI_USAGE_LOG.md](docs/AI_USAGE_LOG.md). No secrets or private logs are committed.

@@ -1,0 +1,41 @@
+# Consistent cross-platform line endings for ordinary source & docs files
+* text=auto eol=lf
+
+# Explicit text rules for common project files
+*.py text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.jsx text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.sh text eol=lf
+*.sql text eol=lf
+
+# Windows script line endings
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Common binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.woff binary
+*.woff2 binary
+
+# Preserve original dataset files byte-for-byte (must come LAST to override *.md / *.json / *.csv)
+# SHA-256 checksums are pinned in tests/test_dataset_integrity.py.
+data/** -text -eol
