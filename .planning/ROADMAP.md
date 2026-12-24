@@ -10,7 +10,8 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
 
 - [x] **Phase 0: Initialization & Planning** - GSD setup, contract lock, architecture, docs, and risk register
 - [x] **Phase 0.5: Repository Preparation (INSERTED)** - Local Git (`main`), `.gitignore`, `.env.example`, `README.md`, `ARCHITECTURE.md`, Codex audit integration, and CodeRabbit workflow check
-- [ ] **Phase 1: Foundation, Schema & Seed Pipeline** - Backend scaffold, DB schema, idempotent dataset seed, Docker files, and shared contract types
+- [x] **Phase 1: Foundation, Schema & Seed Pipeline** - Backend scaffold, DB schema (`0001_commerce`, 14 tables), idempotent dataset seed (120/3,000/7/3,133), and shared DB contract
+- [x] **Phase 1.5: Integration Review Fixes & Branch Push (INSERTED)** - `/ready` schema/seed checks, `500` correlation ID, 6 city centroids, Ruff clean, CodeRabbit review, and pushed `feature/backend-foundation`
 - [ ] **Phase 2: Auth, Remote `/mcp` Vertical Slice & Early Smoke Test** - Auth/eval token, minimal Streamable HTTP `/mcp` with bearer auth, and early public deployment smoke test
 - [ ] **Phase 3: Safe Commerce, Cart, Confirmation & Guardrails** - Search/filter/ETA, cart management, `preview_order`/`place_order` atomic confirmation, diet/allergen/budget/₹2,000+/injection guardrails
 - [ ] **Phase 4: Order Lifecycle & All 8 MCP Tools** - Tracking simulator, terminal cancellation, `track_order`/`cancel_order`, full 8-tool typed schema check
@@ -96,7 +97,8 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
 |-------|----------------|--------|-----------|
 | 0. Initialization & Planning | 1/1 | Complete | 2026-12-24 |
 | 0.5. Repository Preparation | 1/1 | Complete | 2026-12-24 |
-| 1. Foundation, Schema & Seed Pipeline | 0/TBD | Not started | - |
+| 1. Foundation, Schema & Seed Pipeline | 2/2 (01-01 + Codex DB/seed done) | Complete | 2026-12-24 |
+| 1.5. Integration Review Fixes & Branch Push | 1/1 | Complete | 2026-12-24 |
 | 2. Auth, Remote `/mcp` Vertical Slice & Early Smoke Test | 0/TBD | Not started | - |
 | 3. Safe Commerce, Cart, Confirmation & Guardrails | 0/TBD | Not started | - |
 | 4. Order Lifecycle & All 8 MCP Tools | 0/TBD | Not started | - |

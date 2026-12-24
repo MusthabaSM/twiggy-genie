@@ -1,7 +1,7 @@
 # Twiggy Genie — Architecture
 
-**Status:** Initial design baseline (Phase 0.5 — pre-implementation)  
-**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
+**Status:** Phase 1 & 1.5 database and FastAPI foundation implemented (Alembic `0001_commerce` — 14 application tables); auth/MCP/commerce/agent/UI layers remain planned.
+**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/PHASE_1_REVIEW.md](docs/PHASE_1_REVIEW.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ---
 
@@ -45,9 +45,16 @@ flowchart LR
 
 ---
 
-## 2. Proposed Database Relationships (ER Diagram)
+## 2. Database Relationships (Implemented — Revision `0001_commerce`, 14 Tables)
 
-Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim without mutating source data.
+Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim without mutating source data. Implemented tables in PostgreSQL (Neon development): `users`, `user_profiles`, `auth_tokens`, `restaurants`, `dishes`, `allergens`, `dish_allergens`, `user_allergens`, `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items`, and `order_status_history` (plus `alembic_version` and 2 snapshot-immutability triggers; see [docs/DATABASE.md](docs/DATABASE.md)).
+
+*(Planned later in Phase 5: chat session/message persistence and tool-call audit log tables.)*
+
+Key Phase 1 hardening details:
+- **`GET /ready`** verifies DB connectivity (`SELECT 1`), required table existence (`restaurants`, `dishes`, `allergens`, `dish_allergens`), and exact expected seed counts (`120`, `3000`, `7`, `3133`) in one lightweight query — returning sanitized HTTP `503` when DB, schema, or catalogue data is missing.
+- **Deterministic city fallback coordinates:** `app.core.locations.CITY_FALLBACK_COORDINATES` (immutable `MappingProxyType`) defines dataset-derived centroids for all 6 supported cities (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`); unknown cities raise `ValueError`.
+- **Error correlation & sanitization:** `X-Request-ID` is persisted on `request.state` so outer `ServerErrorMiddleware` HTTP `500` responses include the correlation ID in both header and JSON body without leaking internals; `HTTPException` headers (`Allow`, `WWW-Authenticate`) are preserved; logging redacts quoted keys/values and sensitive DB URL query params.
 
 ```mermaid
 erDiagram

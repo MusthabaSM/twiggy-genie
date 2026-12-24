@@ -49,25 +49,59 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 ## Current Implementation Status
 
-**Phase 0.5 — Repository preparation complete. No application code has been implemented yet.**
+**Phase 1 & 1.5 (Backend Foundation, PostgreSQL Schema, Seeding & Review Fixes) — Complete on `feature/backend-foundation` (not yet merged to `main`).**  
+FastAPI foundation, Alembic revision `0001_commerce`, 14 PostgreSQL tables on development Neon, idempotent catalogue seeding, readiness/error-correlation fixes, city fallback coordinates, and CodeRabbit review are complete and verified (`47/47` pytest, Ruff lint & format clean).
 
-### Completed (Planning & Repo Setup)
-- Project brief review ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), kept unchanged)
-- Dataset integrity audit and validator suite (by Codex: `scripts/validate_dataset.py`, `tests/test_dataset_integrity.py`, [docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md))
-- Planning and decision suite ([docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/SCORECARD.md](docs/SCORECARD.md), [docs/DECISIONS.md](docs/DECISIONS.md), [docs/AI_USAGE_LOG.md](docs/AI_USAGE_LOG.md))
-- GSD Core `.planning/` state initialization
-- Local Git repository initialized on `main` (no remote or commits yet)
-- `.gitignore`, `.env.example`, `README.md`, and `ARCHITECTURE.md` baseline
+### Completed
+- Project brief ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), unchanged) & dataset audit ([docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md), 6 byte-preserved files in `data/twiggy_genie_v1/`)
+- Backend foundation (`backend/`): `uv` + Python `3.12.10` + `uv.lock`, `app.core.{config,logging,exceptions,locations}`, `app.db.{base,session}`, `app.api.health`, `app.main`
+- **PostgreSQL schema (`0001_commerce` head, Codex-owned):** **14 application tables** (`users`, `user_profiles`, `auth_tokens`, `restaurants`, `dishes`, `allergens`, `dish_allergens`, `user_allergens`, `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items`, `order_status_history`) plus `alembic_version` and 2 snapshot-protection triggers (see [docs/DATABASE.md](docs/DATABASE.md))
+- **Idempotent seeding:** **120 restaurants** (111 open, 9 closed), **3,000 dishes** (120 menus of 25, 768 Jain-friendly, 430 `spice_level=0`, 0 orphans), **7 allergens**, and **3,133 dish-allergen relationships** (reseed inserts `0` duplicate rows)
+- **Endpoints & resilience:** `GET /health` (`200`), `GET /ready` (verifies connectivity, required schema tables, and expected catalogue counts; returns `503` on missing DB, missing schema, or incomplete seed), `X-Request-ID` preserved across `500` errors and exception headers (`Allow`, `WWW-Authenticate`), sanitized JSON logs (including quoted keys/values & query passwords), configurable CORS, and lifespan pool disposal
+- **Deterministic city fallback coordinates:** centralized immutable mapping (`app.core.locations.CITY_FALLBACK_COORDINATES`) for all 6 cities (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`)
+- **Automated verification:** **47/47** pytest passed (with dev opt-in read-only Neon checks; `1` upstream Starlette `httpx2` warning), Ruff lint (`0` errors) and format (`23/23` formatted)
 
 ### Planned (Not Yet Implemented)
-- FastAPI backend, SQLAlchemy/Alembic schema, and idempotent seed loader (`backend/`)
-- Auth, profile API, `POST /api/eval/token`, and bearer middleware
-- Streamable HTTP `/mcp` server and all 8 typed ordering tools
-- Commerce rules, ETA, fees, deterministic guardrails, confirmation binding, and order lifecycle simulator
-- Interchangeable `LLMProvider` with initial Gemini integration and Genie agent orchestrator
-- React + TypeScript + Vite + Tailwind web UI with SSE chat, tool trace panel, and live cart panel
-- Dockerfile, `docker-compose.yml`, early public HTTPS smoke test, and live E2E eval harness
+- Docker packaging (`Dockerfile`, `docker-compose.yml` — **deferred to Phase 2 deployment prep**)
+- Auth endpoints, password/token hashing, `POST /api/eval/token`, bearer resolution, and two-user isolation (Phase 2)
+- Streamable HTTP `/mcp` server and all 8 typed ordering tools (Phase 2–4)
+- Commerce rules, ETA, fees, deterministic guardrails, confirmation binding, and order lifecycle simulator (Phase 3–4)
+- Interchangeable `LLMProvider` with initial Gemini integration and Genie agent orchestrator (Phase 5)
+- React + TypeScript + Vite + Tailwind web UI with SSE chat, tool trace panel, and live cart panel (Phase 5)
+- Live E2E eval harness (25–40 intents) and external MCP client transcript (Phase 6)
 - Optional bonus features (Hinglish first, deferred until core passes live verification)
+
+### Known Limitations
+- **Docker CLI unavailable locally** — packaging/container build verification deferred to Phase 2.
+- **No app auth/MCP/commerce/agent routes yet** — only `/health` and `/ready` are live; schema alone does not enforce tenant isolation or human consent.
+- **Upstream Starlette warning:** `TestClient` emits `StarletteDeprecationWarning` recommending `httpx2` (not suppressed; tracked for dependency maintenance).
+- **PostgreSQL concurrency & seed retry tests:** Current rollback tests prove sequential DB constraints and rollback isolation, not two-session race conditions or live PostgreSQL seed recovery.
+
+---
+
+## Local Backend Setup & Verification (Windows PowerShell)
+
+Ensure `.env` exists at the repository root (copied from `.env.example`) with a valid PostgreSQL/Neon `DATABASE_URL`. Never commit `.env`.
+
+```powershell
+# 1. Install locked Python 3.12 backend dependencies
+Set-Location backend
+uv sync --python 3.12
+
+# 2. Run the API server locally
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+
+# 3. Verify health & database readiness (in a second terminal)
+Invoke-RestMethod http://127.0.0.1:8000/health
+Invoke-RestMethod http://127.0.0.1:8000/ready
+
+# 4. Run tests (dataset + config + health + database + integration) and Ruff checks from backend/
+uv run pytest -v
+.\.venv\Scripts\ruff.exe check --config pyproject.toml app migrations ../scripts ../tests
+.\.venv\Scripts\ruff.exe format --check --config pyproject.toml app migrations ../scripts ../tests
+```
+
+Root `.env` is resolved independently of the current working directory (`app.core.config.ROOT_ENV_FILE`). Standard `postgres://` and `postgresql://` URLs are normalized to `postgresql+psycopg://` (psycopg 3) while preserving SSL and query parameters (defaulting `sslmode=require` on `*.neon.tech` if omitted).
 
 ---
 
@@ -101,7 +135,8 @@ Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 
 |---|---|---|
 | Phase 0 | Initialization & Planning | Complete |
 | Phase 0.5 | Repository Preparation | Complete |
-| Phase 1 | Foundation, Schema, Contracts & Seed Pipeline | Not started |
+| Phase 1 | Foundation, Schema, Contracts & Seed Pipeline | Complete (`feature/backend-foundation`) |
+| Phase 1.5 | Integration Review Fixes, CodeRabbit & Branch Push | Complete (`feature/backend-foundation`, pending merge) |
 | Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Not started |
 | Phase 3 | Commerce, Cart, Atomic Confirmation & Guardrails | Not started |
 | Phase 4 | Order Lifecycle Simulator & All 8 MCP Tools | Not started |

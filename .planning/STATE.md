@@ -2,11 +2,11 @@
 gsd_state_version: '1.0'
 status: planning
 progress:
-  total_phases: 9
-  completed_phases: 2
-  total_plans: 2
-  completed_plans: 2
-  percent: 22
+  total_phases: 10
+  completed_phases: 4
+  total_plans: 5
+  completed_plans: 5
+  percent: 40
 ---
 
 # Project State
@@ -16,16 +16,16 @@ progress:
 See: `.planning/PROJECT.md` (updated 2026-12-24)
 
 **Core value:** Deterministic server-side enforcement of auth, diet, allergen, budget, confirmation, and approval guardrails across one `/mcp` contract used by both external clients and Genie.
-**Current focus:** Phase 0.5 finalized — initial `main` repository baseline ready for Phase 1 (backend scaffold, schema, contracts, and DB seed).
+**Current focus:** Phase 1 & 1.5 complete on `feature/backend-foundation` — ready to start Phase 2 (Auth, `/api/eval/token`, remote `/mcp` vertical slice, Docker packaging & early smoke test).
 
 ## Current Position
 
-Phase: 0.5 of 7 (Repository Preparation — Finalized)
+Phase: 1.5 of 7 (Integration Review Fixes & Branch Push — Complete)
 Plan: 1 of 1 in current phase
-Status: Phase 0.5 finalized — dataset extracted & verified (13/13 integrity tests), `.gitattributes` added, initial `main` commit baseline prepared
-Last activity: 2026-12-24 — Added `.gitattributes` (`data/** -text -eol`), refreshed stale docs, verified validator (exit 0 / strict exit 1) & 13/13 tests, finalized Phase 0.5 repo baseline
+Status: Phase 1.5 verified (`47/47` pytest, Ruff clean, Alembic `0001_commerce` head, CodeRabbit reviewed) — ready to commit & push `feature/backend-foundation`
+Last activity: 2026-12-24 — Fixed `/ready`, `500` correlation ID, city centroids, Ruff & CodeRabbit findings, updated docs & scorecard
 
-Progress: [██░░░░░░░░] 22%
+Progress: [████░░░░░░] 40%
 
 ## Performance Metrics
 
@@ -40,6 +40,9 @@ Progress: [██░░░░░░░░] 22%
 |-------|-------|-------|----------|
 | 0. Initialization & Planning | 1 | - | - |
 | 0.5. Repository Preparation | 1 | - | - |
+| 1. Backend Foundation (01-01) | 1 | - | - |
+| 1. DB Schema & Seed (Codex) | 1 | - | - |
+| 1.5. Integration Fixes & Review | 1 | - | - |
 
 ## Accumulated Context
 
@@ -60,9 +63,11 @@ None yet.
 
 ### Blockers/Concerns
 
-- **Docker missing**: `docker` CLI is not installed/on PATH in this environment.
+- **Docker missing**: `docker` CLI is not installed/on PATH; Docker packaging (`Dockerfile`, `docker-compose.yml`) deferred to Phase 2 deployment prep.
 - **App hosting & uptime**: Choose deployment platform (e.g., Railway / Render / Fly.io + Neon PostgreSQL) before Phase 2 smoke deploy; ensure uptime through 31 Jan 2027.
-- **Credentials kept local**: Ensure `.env` stays ignored and contains valid local Neon `DATABASE_URL` and `GEMINI_API_KEY` before live DB/agent phases (never commit or log `.env`).
+- **Gemini credentials**: Root `.env` Neon `DATABASE_URL` verified (`0001_commerce` + seeded catalogue); `GEMINI_API_KEY` not yet exercised (Phase 5).
+- **Phase 3 reminder (CodeRabbit)**: Cart-item mutations must atomically increment `Cart.version` inside the same transaction so prior confirmations become stale.
+- **Upstream warning**: Starlette `TestClient` emits `StarletteDeprecationWarning` recommending `httpx2` (documented, not suppressed).
 - **Deadline & 5-day commit ambiguity**: Public rules say 26 Dec 2026 11:59 PM IST; dashboard says 27 Dec 2026 11:59 PM IST and asks for commits across 5 days. Target 26 Dec and clarify with organizer (never backdate commits).
 
 ## Deferred Items
@@ -73,6 +78,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-24 14:10 IST
-Stopped at: Completed Phase 0.5 repository preparation (Git `main`, `.gitignore`, `.env.example`, `README.md`, `ARCHITECTURE.md`, planning updates)
+Last session: 2026-12-24 14:42 IST
+Stopped at: Phase 1.5 finalized on `feature/backend-foundation` (awaiting merge decision before Phase 2)
 Resume file: None

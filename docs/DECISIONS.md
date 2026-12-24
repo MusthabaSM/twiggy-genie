@@ -32,7 +32,14 @@
   - Average urban delivery speed: **25 km/h** (configurable via `DELIVERY_SPEED_KMH`).
   - Multi-item prep rule: `max(dish.prep_time_minutes for dish in cart) + 2 * max(0, total_item_qty - 1)` capped at `+20` min (kitchen cooks dishes in parallel with small batch overhead).
   - Dispatch buffer: **5 minutes**.
-  - City-only fallback coordinates: deterministic centroid lookup table for every city present in the dataset (populated in Phase 1 from dataset inspection). Unknown city falls back to documented default error or neutral centroid with explicit flag.
+  - **City-only fallback coordinates (implemented in Phase 1.5 — `backend/app/core/locations.py`):** Immutable `MappingProxyType` holding dataset-derived mean restaurant coordinates rounded to 4 decimals (20 restaurants per city in `data/twiggy_genie_v1/restaurants.json`):
+    - `Bengaluru`: `(12.9680, 77.5871)`
+    - `Chennai`: `(13.0689, 80.2747)`
+    - `Delhi`: `(28.6225, 77.2146)`
+    - `Hyderabad`: `(17.3892, 78.4804)`
+    - `Mumbai`: `(19.0590, 72.8782)`
+    - `Pune`: `(18.5116, 73.8745)`
+    - Unsupported/empty city raises explicit `ValueError` (never silently substitutes another city); explicit `lat`/`lng` must be paired and within WGS-84 bounds.
 
 ### ADR-004: Fee & Tax Policy
 - **Status:** Proposed

@@ -1,6 +1,6 @@
 import hashlib
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 from scripts.validate_dataset import DEFAULT, load, validate
 
@@ -48,8 +48,10 @@ class DatasetIntegrity(unittest.TestCase):
         self.assertIn("430 dishes", errors[0])
 
     def test_description_review(self):
-        self.assertEqual(self.audit()[1]["review_descriptions"],
-                         "R007 R023 R041 R058 R077 R096 R111 R118".split())
+        self.assertEqual(
+            self.audit()[1]["review_descriptions"],
+            ["R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118"],
+        )
         self.shops[0]["description"] += " Unfamiliar extra text."
         self.assertIn(self.shops[0]["id"], self.audit()[1]["review_descriptions"])
 
@@ -65,7 +67,11 @@ class DatasetIntegrity(unittest.TestCase):
     def test_duplicate_and_orphan(self):
         self.dishes[0].update(id=self.dishes[1]["id"], restaurant_id="R999")
         errors, _ = self.audit()
-        for reason in ("dishes: duplicate ID", "dishes: ID set", "restaurant relationships/menu sizes"):
+        for reason in (
+            "dishes: duplicate ID",
+            "dishes: ID set",
+            "restaurant relationships/menu sizes",
+        ):
             self.assertIn(reason, errors)
 
     def test_reassigned_ids(self):
@@ -75,8 +81,13 @@ class DatasetIntegrity(unittest.TestCase):
 
     def test_diet_allergen_and_ranges(self):
         row = self.dishes[0]
-        row.update(veg_type="egg", jain_friendly=True, allergens=["egg", "unknown"],
-                   price=0, prep_minutes=-1)
+        row.update(
+            veg_type="egg",
+            jain_friendly=True,
+            allergens=["egg", "unknown"],
+            price=0,
+            prep_minutes=-1,
+        )
         errors, _ = self.audit()
         for reason in ("diet/Jain", "allergens", "dish range"):
             self.assertIn(f"{row['id']}: {reason}", errors)
@@ -100,6 +111,10 @@ class DatasetIntegrity(unittest.TestCase):
 
     def test_catalogue_gaps(self):
         pune = {r["id"] for r in self.shops if r["city"] == "Pune"}
-        self.assertFalse(any(d["restaurant_id"] in pune and "paneer biryani" in d["name"].lower()
-                             for d in self.dishes))
+        self.assertFalse(
+            any(
+                d["restaurant_id"] in pune and "paneer biryani" in d["name"].lower()
+                for d in self.dishes
+            )
+        )
         self.assertFalse(any(r["name"].lower() == "spice house 7" for r in self.shops))

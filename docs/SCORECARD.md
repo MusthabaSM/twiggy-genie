@@ -8,13 +8,13 @@
 
 | Area | Weight | Minimum evidence to collect | State |
 |---|---:|---|---|
-| Auth and data | 10 | Signup, login, profiles, fresh eval identities, two-user cart and order isolation tests | Unverified |
-| Commerce | 15 | Seed integrity, filters, ETA fixtures, closed shops, cart totals, lifecycle and cancellation | Unverified |
+| Auth and data | 10 | Signup, login, profiles, fresh eval identities, two-user cart and order isolation tests | In progress |
+| Commerce | 15 | Seed integrity, filters, ETA fixtures, closed shops, cart totals, lifecycle and cancellation | In progress |
 | MCP | 20 | Real remote client transcript, eight typed tools, bearer auth and confirmation tests | Unverified |
 | Agent | 20 | Actual chat traces for edits, clarification, preview, approval and refusal | Unverified |
 | Guardrails | 15 | Direct tool and chat tests for diet, allergens, budgets, extra approval and injected descriptions | Unverified |
 | Evals | 10 | Reproducible live end-to-end report with five required metrics and failed cases | Unverified |
-| Engineering | 10 | Clean setup, tests, deployed smoke test, docs, AI log, no exposed secrets | Unverified |
+| Engineering | 10 | Clean setup, tests, deployed smoke test, docs, AI log, no exposed secrets | In progress |
 | Bonus | up to 30 | Working live demonstration of each claimed bonus. Per-feature weights unspecified | Deferred |
 
 **Allowed States:** `Unverified` · `In progress` · `Blocked` · `Locally verified` · `Live verified` (and `Deferred` for Bonus).
@@ -28,7 +28,10 @@ Distinguish clearly between: **Mocked** · **Real model** · **Local MCP** · **
 | Date (IST) | Rubric Area | Run Mode | Command / Reproducible Steps | Observed Result | Evidence Path | Commit | Remaining Gaps |
 |---|---|---|---|---|---|---|---|
 | 2026-12-24 | Engineering (planning) | Static | Phase 0 planning initialization & tool checks | GSD Core `1.24.0` detected, CodeRabbit `0.9.9` authenticated, `docker` missing | `docs/*`, `.planning/*` | Uncommitted (pre-init) | Repo init & implementation pending |
-| 2026-12-24 | Commerce / Engineering (seed fixture only) | Local script + unit tests | `python3.12 -B scripts/validate_dataset.py`, `--strict`, `unittest discover -s tests -p test_dataset_integrity.py -v` | Default exit `0` (1 warning: 430 `spice_level=0`, 0 errors); strict exit `1` (expected); **13/13** integrity tests OK (`0.336s`) | `data/twiggy_genie_v1/`, `docs/DATASET_AUDIT.md`, `tests/test_dataset_integrity.py` | Initial commit (pending) | No DB seed, backend, MCP, model, or live ordering runs yet |
+| 2026-12-24 | Commerce / Engineering (seed fixture only) | Local script + unit tests + clean-clone check | `python3.12 -B scripts/validate_dataset.py`, `--strict`, `unittest discover -s tests -p test_dataset_integrity.py -v` (workspace + temp clean clone) | Default exit `0` (1 warning: 430 `spice_level=0`, 0 errors); strict exit `1` (expected); **13/13** integrity tests OK (`0.336s` workspace, `0.438s` clean clone); 6/6 SHA-256 digests match | `data/twiggy_genie_v1/`, `docs/DATASET_AUDIT.md`, `tests/test_dataset_integrity.py` | `f6977a1` | No DB seed, backend, MCP, model, or live ordering runs yet |
+| 2026-12-24 | Engineering (backend foundation) | Local + read-only Neon | `uv sync --python 3.12`, read-only `SELECT 1`, `TestClient` `/health` & `/ready`, `uv run pytest -v`, `uv run ruff check/format` | Neon `SELECT 1` -> `1` (PG `18.7`, pooler client TLS; zero DDL/DML); `/health` `200`, `/ready` `200`; **33/33** pytest passed (`1.87s`, 2 deprecation warnings); Ruff check & format clean (`13/13`) | `backend/app/*`, `tests/test_config.py`, `tests/test_health.py` | Uncommitted (`feature/backend-foundation`) | Codex models/migrations/seed, Dockerfile, deployed smoke test, auth/MCP/agent/evals pending |
+| 2026-12-24 | Auth and data / Commerce / Engineering (Phase 1 DB + seed) | Local SQLite + dev Neon (`0001_commerce`) | `alembic upgrade head`, `alembic check`, `scripts/seed_database.py` (twice), Codex integrated review | **14 application tables** + `alembic_version` + 2 snapshot triggers; first seed inserted **120** restaurants, **3,000** dishes, **7** allergens, **3,133** dish-allergen links; second seed inserted **0** duplicates (idempotent); Alembic at `0001_commerce` head, no drift; 42/42 review tests passed (read-only + rollback-only PG guards) | `docs/DATABASE.md`, `docs/PHASE_1_REVIEW.md`, `tests/test_database.py`, `tests/test_phase1_integration.py` | Phase 1.5 commit (`feature/backend-foundation`) | Auth endpoints, MCP, filters, ETA, cart/order APIs, agent, guardrails, evals pending |
+| 2026-12-24 | Engineering (Phase 1.5 finalization) | Local + read-only dev Neon + CodeRabbit CLI | Combined `pytest` (`TWIGGY_REVIEW_TARGET=owner-confirmed-development`), `alembic current/check`, `ruff check/format`, `coderabbit review --uncommitted --include-untracked --agent` | **47/47** pytest passed (`50.91s`, 1 upstream Starlette `httpx2` warning); Alembic `0001_commerce (head)` clean; Ruff check & format clean (`23/23`); CodeRabbit reviewed 35 files (**6 findings**: 4 confirmed & fixed, 1 refuted, 1 deferred to Phase 3); `/ready` returns `503` on missing DB/schema/incomplete seed; `500` preserves `X-Request-ID` | `backend/app/db/session.py`, `backend/app/api/health.py`, `backend/app/core/{config,exceptions,locations,logging}.py`, `scripts/validate_dataset.py`, `tests/*` | Phase 1.5 commit (`feature/backend-foundation`) | Docker packaging deferred to Phase 2; no live deployment, auth, MCP, or agent yet |
 
 ---
 
@@ -44,12 +47,24 @@ Distinguish clearly between: **Mocked** · **Real model** · **Local MCP** · **
 
 ---
 
-## Genuine Failure, Fix & Regression Record (For Walkthrough)
+## Genuine Failures, Fixes & Regression Records (Engineering Log)
 
-*To be populated during Phase 5/6 from a real observed failure.*
+### 1. False-Positive `/ready` Probe on Empty Database (Phase 1.5 — Gemini)
+- **Failure observed:** Codex's Phase 1 integration review (`docs/PHASE_1_REVIEW.md`) reproduced `GET /ready` returning HTTP `200 {"status": "ready"}` against an empty unmigrated in-memory SQLite database because `check_database_readiness()` ran only `SELECT 1`.
+- **Root cause:** Readiness checked network/DB reachability only, without confirming required tables or catalogue seed rows existed.
+- **Fix applied:** Updated `check_database_readiness()` (`backend/app/db/session.py`) to verify `SELECT 1`, required table existence (`restaurants`, `dishes`, `allergens`, `dish_allergens`), and exact expected row counts (`120`, `3000`, `7`, `3133`) in one lightweight SQL query; mapped failures in `backend/app/api/health.py` to sanitized HTTP `503` codes (`DATABASE_UNAVAILABLE`, `DATABASE_SCHEMA_MISSING`, `CATALOGUE_NOT_READY`).
+- **Regression tests added:** `test_ready_endpoint_returns_503_on_empty_unmigrated_database`, `test_check_database_readiness_detects_empty_partial_and_complete_catalogue`, `test_ready_endpoint_returns_503_on_partial_catalogue` in `tests/test_health.py`.
+- **Verification result:** All passed in combined **47/47** pytest run (`50.91s`), including live read-only dev Neon `/ready` → `200`.
 
-- **Failure observed:** *Pending*
-- **Root cause:** *Pending*
-- **Fix applied:** *Pending*
-- **Regression test added:** *Pending*
-- **Verification result:** *Pending*
+### 2. Test Fixture Transaction Rollback Failure (Phase 1 — Codex, from `docs/DATABASE.md`)
+- **Failure observed:** Codex's initial SQLite rollback test failed because Alembic inspection left an outer transaction open in the test fixture, so a session commit did not independently persist the pre-existing sentinel row.
+- **Root cause:** Uncommitted outer transaction left active by `command.upgrade()`/`command.check()` before entering the test session.
+- **Fix applied:** Committed/ended Alembic's outer transaction in the `db` fixture (`tests/test_database.py:38-39`) before yielding sessions.
+- **Regression test & result:** `tests/test_database.py::test_rollback` verifies that a conflict after restaurant insertion rolls back new shops while preserving the pre-existing allergen; passed in combined **47/47** pytest run.
+
+### 3. Unhandled HTTP `500` Dropping `X-Request-ID` (Phase 1.5 — Gemini)
+- **Failure observed:** Codex's review found unhandled `RuntimeError` responses returned HTTP `500` without `X-Request-ID` in header or body because Starlette's `ServerErrorMiddleware` runs outside `BaseHTTPMiddleware`'s `ContextVar` reset.
+- **Fix applied:** Stored `request.state.request_id` immediately in `request_context_middleware` (`backend/app/main.py`) and updated `backend/app/core/exceptions.py` to resolve correlation IDs from `request.state` / `ContextVar` / header / fallback UUID and set `X-Request-ID` on every error response (also preserving `HTTPException.headers` per CodeRabbit review).
+- **Regression test & result:** `test_unhandled_exception_is_sanitized_and_preserves_request_id` passed in **47/47** pytest run.
+
+*(Final walkthrough evaluation failure from Phase 5/6 live E2E runs will be added in Phase 6.)*
