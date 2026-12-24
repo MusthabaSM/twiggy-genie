@@ -288,7 +288,16 @@ def update_profile(
                 message=f"Field '{required_field}' cannot be null.",
             )
 
-    profile = db.get(UserProfile, auth_user.user_id)
+    stmt = (
+        select(UserProfile)
+        .where(UserProfile.user_id == auth_user.user_id)
+        .execution_options(populate_existing=True)
+    )
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        # Serialize allergen-only updates with checkout/menu UserProfile FOR SHARE locks.
+        stmt = stmt.with_for_update()
+    profile = db.scalar(stmt)
     if profile is None:
         raise AppError(
             status_code=status.HTTP_404_NOT_FOUND,

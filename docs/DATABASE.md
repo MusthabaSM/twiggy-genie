@@ -1,8 +1,18 @@
-# Phase 1 database handoff
+# Database handoff & migration history
 
-24 December 2026 · PostgreSQL on Neon · Revision `0001_commerce` (initial head)
+24 December 2026 · PostgreSQL on Neon · Current head: **`0002_checkout_context`** (`down_revision = "0001_commerce"`)
 
-The owner confirmed the root configuration points to their development database. The shared synchronous engine used psycopg 3 and had no process-level database URL override. A read-only preflight found zero existing tables. After upgrade, Alembic reported head and no new upgrade operations. A separate read-only check after both commits found 14 application tables plus alembic_version and two snapshot triggers.
+## Migration history
+
+- **`0001_commerce`** (Phase 1): Initial 14 application tables + `alembic_version` + 2 snapshot-protection triggers (`immutable_lines` on `order_items`, `immutable_totals` on `orders`). Seeded **120** restaurants, **3,000** dishes, **7** allergens, **3,133** dish-allergen links (idempotent reseed inserted 0).
+- **`0002_checkout_context`** (Phase 3B, applied to dev Neon in Phase 3D): Forward-only additive nullable columns:
+  - `carts`: `constraint_budget`, `constraint_diet`, `constraint_excluded_allergens` (`JSON`), `constraint_max_eta_minutes`, `constraint_preferences` (`String(250)`).
+  - `order_confirmations`: `delivery_lat`, `delivery_lng`, `delivery_uses_fallback`, `estimated_eta_minutes`, `items_snapshot` (`JSON`), `constraints_snapshot` (`JSON`), `extra_approval_token_hash` (`String(64)`).
+  - `orders`: `delivery_lat`, `delivery_lng`, `delivery_uses_fallback`, `estimated_eta_minutes`, `special_instructions` (`String(250)`), `preferences_snapshot` (`String(250)`).
+  - Expanded `immutable_totals` / `immutable_orders_UPDATE` triggers protect all new `orders` snapshot columns while continuing to allow `status` and `cancelled_at` lifecycle updates.
+  - Note (CodeRabbit Phase 3D): On SQLite, `batch_alter_table` rebuilds populated tables; empty SQLite test DBs and PostgreSQL in-place `ALTER TABLE` upgrades work cleanly. Development Neon upgraded cleanly (`0001_commerce` → `0002_checkout_context (head)`, `alembic check` clean, catalogue counts unchanged, 0 user/order rows). Production remains untouched.
+
+The owner confirmed the root configuration points to their development database. The shared synchronous engine used psycopg 3 and had no process-level database URL override. A read-only preflight before Phase 1 found zero existing tables; a read-only preflight before Phase 3D confirmed `0001_commerce` with exact catalogue counts (`120 / 3,000 / 7 / 3,133`) and zero user/order rows.
 
 ## Reproduction
 

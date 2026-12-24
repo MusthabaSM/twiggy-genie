@@ -49,45 +49,39 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 ## Current Implementation Status
 
-**Phase 2.6B (Final Phase 2 Quality Gate) — Complete locally on `feature/auth-mcp` (not merged to `main`, not publicly deployed yet).**  
-Authentication, profile management, PostgreSQL verification, stateless Streamable HTTP `/mcp` (`search_restaurants`), `GET /api/restaurants`, adopted **C + T2** pricing/ETA policy, Vercel deployment readiness, CodeRabbit review (`5/5` findings fixed), and a single complete **`168/168`** test run are complete.
+**Phase 3D (Complete Commerce Quality Gate) — Complete locally on `feature/commerce-orders` (not merged to `main`, not publicly deployed yet).**  
+All **eight mandatory MCP tools** (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`), persistent order-specific cart constraints (`0002_checkout_context` applied to **development Neon only**), atomic checkout with single-use confirmation IDs + distinct high-value approval above `₹2,000.00`, serverless timestamp-driven order lifecycle & terminal cancellation, REST commerce adapters, disposable PostgreSQL 18 concurrency tests, CodeRabbit review (`9` findings triaged), and Phase 3D regression verification are complete.
 
 ### Completed
 - Project brief ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), unchanged) & dataset audit ([docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md), 6 byte-preserved files in `data/twiggy_genie_v1/`)
-- **PostgreSQL schema (`0001_commerce` head):** **14 application tables** + `alembic_version` + 2 snapshot-protection triggers; idempotent seed verified (**120 restaurants**, **3,000 dishes**, **7 allergens**, **3,133 dish-allergen links**; see [docs/DATABASE.md](docs/DATABASE.md))
-- **Authentication & profile APIs (Phase 2A + 2A.1):** `POST /api/auth/signup`, `login`, `logout`, `GET`/`PATCH /api/profile`, `POST /api/eval/token` (exact `{"token": "..."}`, Argon2id, SHA-256 token digests, fresh isolated eval user per call, all 4 diets / 7 allergens / 6 cities, idle rate-limit bucket eviction, empty `EVAL_DEFAULT_BUDGET=` accepted as `None`). Verified on dev Neon PostgreSQL via rollback-isolated tests ([docs/AUTH_POSTGRES_VERIFICATION.md](docs/AUTH_POSTGRES_VERIFICATION.md))
-- **Remote Streamable HTTP MCP (1 of 8 tools) & REST discovery (Phase 2B + 2.5A + 2.6A):**
-  - Official Python MCP SDK (`mcp==1.30.0`, `stateless=True`, `json_response=True`) mounted at exact **`/mcp`** (see [docs/MCP.md](docs/MCP.md))
-  - Working tool: **`search_restaurants`** (typed input/output schemas, diet/allergen/budget/ETA/spice filters, closed-shop info, untrusted descriptions excluded from projection)
-  - **`GET /api/restaurants`** registered in shared `app.main` reusing the exact same search service and bearer auth
-  - **`/mcp/`** returns an intentional JSON `404` (no `307` trailing-slash redirect); `/mcp/mcp` returns `404`
-  - **Startup logs** emit `database_configured=<bool>` only — zero database URLs (even masked)
-- **Approved C + T2 pricing & ETA policy (Phase 2.6A, [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md)):**
-  - Original catalogue prices are **all-inclusive** in exact `Decimal` INR (`delivery_fee = 0.00`, `platform_fee = 0.00`, `tax = 0.00`, no discounts; earlier A + T0 fee/tax proposal superseded)
-  - ETA = `prep_minutes + min(20, 2 * (quantity - 1)) + ceil(haversine_km * 1.3 * 60 / 25)` with **no dispatch buffer** (`DELIVERY_SPEED_KMH=25`, `DELIVERY_ROAD_FACTOR=1.3`; earlier 5-min buffer superseded)
-  - Inclusive budget cap = tighter of profile and requested caps; literal "under ₹X" uses `strict_under(X)` (`X - 0.01`)
-- **Vercel deployment prep ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)):** `backend/.vercelignore`, DNS-rebinding protection enabled with validated `PUBLIC_BASE_URL` / `VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_BRANCH_URL` / `VERCEL_URL` / `MCP_ALLOWED_HOSTS` (no wildcards), serverless pool config verified (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=2`, `DB_POOL_RECYCLE=180`, `DB_POOL_PRE_PING=true`, `DB_CONNECT_TIMEOUT=10`)
-- **Verification (Phase 2.6B):**
-  - Single complete `pytest` run (`TWIGGY_REVIEW_TARGET=owner-confirmed-development`): **`168 passed, 1 warning in 78.84s`** (zero skips; includes isolated SQLite, dataset integrity, pricing/ETA/diet/search, official MCP SDK loopback, dev Neon auth, and dev Neon E2E `eval/token → /mcp → search_restaurants → REST parity → zero persistent rows`)
-  - CodeRabbit CLI (`--uncommitted --include-untracked --agent`): **completed**, 45 files reviewed, **5/5 findings confirmed & fixed** (empty `EVAL_DEFAULT_BUDGET=`, idle rate-limit bucket eviction, outer rollback cleanup in `test_mcp_postgres.py`, and 2 README clarifications)
-  - Ruff lint & format: **clean across all 46 Python files** (after 1-line wrap in `auth.py`)
-  - Alembic: `0001_commerce (head)`, `No new upgrade operations detected.` · Dataset validator: exit `0`
+- **PostgreSQL schema (`0002_checkout_context` head on dev Neon):** **14 application tables** + `alembic_version` + expanded snapshot-protection triggers (`immutable_lines` on `order_items`, `immutable_totals` on `orders`). Idempotent seed preserved (**120 restaurants**, **3,000 dishes**, **7 allergens**, **3,133 dish-allergen links**, 0 user/order rows; see [docs/DATABASE.md](docs/DATABASE.md))
+- **Authentication & profile APIs (Phase 2A + 2A.1 + Phase 3D lock hardening):** `POST /api/auth/signup`, `login`, `logout`, `GET`/`PATCH /api/profile` (row-locked `UserProfile FOR UPDATE` serializing allergen updates with checkout), `POST /api/eval/token` (exact `{"token": "..."}`, Argon2id, SHA-256 token digests, fresh isolated eval user per call, all 4 diets / 7 allergens / 6 cities). Verified on dev Neon PostgreSQL ([docs/AUTH_POSTGRES_VERIFICATION.md](docs/AUTH_POSTGRES_VERIFICATION.md))
+- **Remote Streamable HTTP MCP (ALL 8 OF 8 tools) & REST parity (Phases 2B–3D):**
+  - Official Python MCP SDK (`mcp==1.30.0`, `stateless=True`, `json_response=True`) mounted at exact **`/mcp`** (see [docs/MCP.md](docs/MCP.md)); `/mcp/` returns intentional JSON `404` (no `307` redirect)
+  - All 8 tools with typed input/output schemas: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`
+  - REST adapters: `GET /api/restaurants`, `GET /api/restaurants/{restaurant_id}/menu`, `GET /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/{dish_id}`, `DELETE /api/cart/items/{dish_id}`, `POST /api/orders/preview`, `POST /api/orders/place`, `GET /api/orders`, `GET /api/orders/{order_id}`, `POST /api/orders/{order_id}/cancel`
+  - **Persistent order-specific constraints (`carts.constraint_*`, [docs/CART.md](docs/CART.md)):** temporary `budget`, `diet`, `exclude_allergens`, `max_eta_minutes`, and `preferences` persist across cart edits without LLM repetition (`reset_order_constraints=True` replaces temporary rules only; profile stays authoritative; cleared on cart empty or checkout)
+  - **Atomic checkout & high-value protection ([docs/CHECKOUT.md](docs/CHECKOUT.md)):** lock order `Cart → OrderConfirmation → Order`; PostgreSQL single materialized `clock_timestamp()` CTE enforces strict `expires_at > clk.ts` at redemption (Phase 3B.3 fix for lock-wait expiry defect); exact `Decimal` boundary (`₹2,000.00` normal vs `₹2,000.01` / `₹2,001.00` requiring `extra_approval_confirmed=True` **plus** distinct preview-bound `extra_approval_token` stored only as SHA-256 hash)
+  - **Serverless order lifecycle ([docs/ORDERS.md](docs/ORDERS.md)):** deterministic elapsed-time simulation (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`, `CANCELLED` terminal and allowed only in `PLACED`/`ACCEPTED`), immutable checkout delivery/ETA/item/price snapshots
+  - **Approved C + T2 pricing & ETA policy ([docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md)):** all-inclusive `Decimal` INR prices (`delivery_fee = platform_fee = tax = 0.00`), Haversine × `1.3` at `25 km/h`, zero dispatch buffer
+  - **Startup logs** emit `database_configured=<bool>` only — zero database URLs, raw tokens, confirmation IDs, or approval tokens
+- **Vercel deployment prep ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)):** `backend/.vercelignore`, DNS-rebinding protection with validated `PUBLIC_BASE_URL` / `VERCEL_*` / `MCP_ALLOWED_HOSTS`, serverless pool config (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=2`, `DB_POOL_RECYCLE=180`, `DB_POOL_PRE_PING=true`, `DB_CONNECT_TIMEOUT=10`)
+- **Pre-CodeRabbit Phase 3D verification:** **`280 passed, 0 failed, 0 skipped, 1 warning in 199.09s`** (isolated SQLite, disposable PG 18 concurrency, dev Neon PG integration & migration `0002_checkout_context`); Ruff clean (`71/71`); dataset validator exit `0` *(post-CodeRabbit-fix rerun recorded in [docs/SCORECARD.md](docs/SCORECARD.md))*
 
 ### Planned (Not Yet Implemented)
-- **Public Vercel deployment & remote external MCP client smoke test** (not deployed yet!)
-- **Remaining 7 MCP tools (Phases 3–4):** `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`
-- Cart editing/confirmation atomicity (every cart-item mutation **must** increment `Cart.version` atomically), ₹2,000/₹2,001 extra approval, lifecycle simulator & cancellation (Phases 3–4)
+- **Public Vercel deployment & remote external MCP Inspector / Claude Desktop / Cursor transcript** (not deployed yet!)
+- **Production Neon database migration** (`0002_checkout_context` applied to dev Neon only)
 - Interchangeable `LLMProvider` with initial Gemini integration & Genie orchestrator (Phase 5)
 - React + TypeScript + Vite + Tailwind web UI with SSE chat, tool trace panel & live cart panel (Phase 5)
-- Live E2E eval harness (25–40 intents) & external MCP Inspector transcript (Phase 6)
+- Live E2E eval harness (25–40 intents) & final submission package (Phase 6)
 - Optional bonus features (Hinglish first, deferred until core passes live verification)
 
 ### Known Limitations
 - **Not publicly deployed yet** — Vercel project creation, env vars, and public HTTPS smoke test remain pending.
-- **Only 1 of 8 MCP tools implemented** (`search_restaurants`); MCP Inspector against public HTTPS has not been run yet.
+- **External MCP trust boundary:** The server verifies confirmation binding, expiry, cart version, and both high-value approval fields (`extra_approval_confirmed` + preview-bound `extra_approval_token`), but cannot independently attest that a human pressed "Yes" inside an arbitrary external MCP client.
 - **Single-process rate limiter:** In-memory sliding-window limiter resets per instance/cold start on serverless.
 - **Upstream Starlette warning:** `TestClient` emits `StarletteDeprecationWarning` recommending `httpx2` (not suppressed).
-- **Concurrency tests:** Rollback tests verify sequential SQL constraints and serialized loopback E2E, not multi-session race contention on a disposable PostgreSQL DB.
+- **SQLite populated migration rebuilds:** `0002_checkout_context` uses `batch_alter_table`; empty SQLite tests and PostgreSQL in-place `ALTER TABLE` work cleanly (populated SQLite upgrades deferred).
 
 ---
 
@@ -175,10 +169,10 @@ Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 
 | Phase 0 | Initialization & Planning | Complete |
 | Phase 0.5 | Repository Preparation | Complete |
 | Phase 1 | Foundation, Schema, Contracts & Seed Pipeline | Complete (`feature/backend-foundation`) |
-| Phase 1.5 | Integration Review Fixes, CodeRabbit & Branch Push | Complete (`feature/backend-foundation`, pending merge) |
-| Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Local quality gate complete (`feature/auth-mcp`); Vercel deploy pending |
-| Phase 3 | Commerce, Cart, Atomic Confirmation & Guardrails | Not started |
-| Phase 4 | Order Lifecycle Simulator & All 8 MCP Tools | Not started |
+| Phase 1.5 | Integration Review Fixes, CodeRabbit & Branch Push | Complete (merged `d4e6f75`) |
+| Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Local complete (merged `7712254`); Vercel deploy pending |
+| Phase 3 | Commerce, Cart, Atomic Confirmation, Guardrails & Order Lifecycle (All 8 MCP Tools) | Complete locally (`feature/commerce-orders`, Phase 3D gate) |
+| Phase 4 | Remaining Public Smoke / Hardening (if split from 3C) | Lifecycle & all 8 MCP tools delivered in Phase 3; deploy pending |
 | Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | Not started |
 | Phase 6 | Live Evals (25–40 intents), External MCP Transcript, Docs & Submission | Not started |
 | Phase 7 | Bonus Features (Hinglish priority) | Deferred |
@@ -189,7 +183,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for exit gates, risks, and early smoke te
 
 ## Evaluation Status
 
-**Not yet executed.** No application backend, `/mcp` endpoint, or live model runs exist yet. All rubric categories remain `Unverified` (Bonus: `Deferred`) in [docs/SCORECARD.md](docs/SCORECARD.md).
+**Live LLM evaluations not yet executed.** Local backend, all 8 `/mcp` tools, guardrails, and PostgreSQL concurrency tests are verified; no public deployment, Genie agent, frontend, or live 25–40 intent LLM runs exist yet. See [docs/SCORECARD.md](docs/SCORECARD.md) for current rubric states (no final competition score inferred).
 
 Once Phase 6 runs, this section will record reproducible live end-to-end metrics across ≥25 (target 40) intents:
 - Task success rate (with denominator)

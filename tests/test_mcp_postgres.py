@@ -9,16 +9,19 @@ import socket
 import threading
 import time
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID
 
 import httpx
 import pytest
 import uvicorn
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
-from test_mcp_search import eligible_catalogue
+from test_mcp_search import EXPECTED_TOOLS, eligible_catalogue
 
 from app.core.auth import hash_access_token
 from app.core.config import settings
@@ -27,6 +30,8 @@ from app.main import create_app
 from app.models import (
     Allergen,
     AuthToken,
+    Cart,
+    CartItem,
     Dish,
     DishAllergen,
     Restaurant,
@@ -53,6 +58,8 @@ def _counts(db: Session) -> dict[str, int]:
         "user_profiles": db.scalar(select(func.count()).select_from(UserProfile)) or 0,
         "auth_tokens": db.scalar(select(func.count()).select_from(AuthToken)) or 0,
         "user_allergens": db.scalar(select(func.count()).select_from(UserAllergen)) or 0,
+        "carts": db.scalar(select(func.count()).select_from(Cart)) or 0,
+        "cart_items": db.scalar(select(func.count()).select_from(CartItem)) or 0,
     }
 
 
@@ -106,7 +113,9 @@ def test_postgres_full_eval_mcp_rest_integration(monkeypatch: pytest.MonkeyPatch
     real_session_local = db_session.SessionLocal
     with real_session_local() as ro_db:
         ro_db.execute(text("SET TRANSACTION READ ONLY"))
-        assert ro_db.scalar(text("SELECT version_num FROM alembic_version")) == "0001_commerce"
+        config = Config(str(Path(__file__).resolve().parents[1] / "backend" / "alembic.ini"))
+        head = ScriptDirectory.from_config(config).get_current_head()
+        assert ro_db.scalar(text("SELECT version_num FROM alembic_version")) == head
         before = _counts(ro_db)
 
     assert (
@@ -219,9 +228,24 @@ def test_postgres_full_eval_mcp_rest_integration(monkeypatch: pytest.MonkeyPatch
                 init = await client.initialize()
                 assert init.capabilities.tools is not None and get_id() is None
                 tools = (await client.list_tools()).tools
-                assert [t.name for t in tools] == ["search_restaurants"]
+                assert [t.name for t in tools] == EXPECTED_TOOLS
                 call = await client.call_tool("search_restaurants", params)
                 assert not call.isError
+                shop = call.structuredContent["restaurants"][0]
+                dish = shop["matching_dishes"][0]
+                menu = await client.call_tool("get_menu", {"restaurant_id": shop["id"]})
+                assert not menu.isError
+                assert any(
+                    i["dish_id"] == dish["id"] and i["compatible_with_profile"]
+                    for i in menu.structuredContent["items"]
+                )
+                edit = await client.call_tool("add_to_cart", {"dish_id": dish["id"]})
+                assert not edit.isError
+                view = await client.call_tool("view_cart", {})
+                assert not view.isError and view.structuredContent == edit.structuredContent["cart"]
+                assert view.structuredContent["version"] == 1
+                assert view.structuredContent["total"] == dish["estimated_total"]
+                assert view.structuredContent["eta_minutes"] == dish["eta_minutes"]
                 return call.structuredContent, params
 
         mcp_payload, params = asyncio.run(_run_mcp_call())

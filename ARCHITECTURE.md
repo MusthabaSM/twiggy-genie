@@ -1,7 +1,7 @@
 # Twiggy Genie — Architecture
 
-**Status:** Phase 2.6B local quality gate complete (`0001_commerce` 14 tables, auth/profile/eval token, `GET /api/restaurants`, stateless `/mcp` with `search_restaurants`, adopted **C + T2** all-inclusive pricing & road-only ETA, Vercel host/pool readiness, `168/168` tests). Remaining 7 MCP tools, cart/checkout, agent, UI, and public deployment are pending.
-**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/MCP.md](docs/MCP.md), [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
+**Status:** Phase 3D local quality gate complete (`0002_checkout_context` 14 tables on dev Neon, auth/profile/eval token, ALL 8 MCP tools at exact `/mcp`, persistent cart constraints, atomic `clock_timestamp()` CTE checkout with high-value token binding, serverless order lifecycle & terminal cancellation, REST commerce adapters, C+T2 pricing & ETA, disposable PG 18 concurrency tests, CodeRabbit review). Public deployment, Genie agent, React UI, and live LLM evaluations remain pending.
+**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/CART.md](docs/CART.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/MCP.md](docs/MCP.md), [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ---
 
@@ -45,9 +45,9 @@ flowchart LR
 
 ---
 
-## 2. Database Relationships (Implemented — Revision `0001_commerce`, 14 Tables)
+## 2. Database Relationships (Implemented — Revision `0002_checkout_context`, 14 Tables)
 
-Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim without mutating source data. Implemented tables in PostgreSQL (Neon development): `users`, `user_profiles`, `auth_tokens`, `restaurants`, `dishes`, `allergens`, `dish_allergens`, `user_allergens`, `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items`, and `order_status_history` (plus `alembic_version` and 2 snapshot-immutability triggers; see [docs/DATABASE.md](docs/DATABASE.md)).
+Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim without mutating source data. Implemented tables in PostgreSQL (Neon development): `users`, `user_profiles`, `auth_tokens`, `restaurants`, `dishes`, `allergens`, `dish_allergens`, `user_allergens`, `carts` (with persistent `constraint_*` columns), `cart_items`, `order_confirmations` (with `items_snapshot`, `constraints_snapshot`, delivery/ETA snapshots, and `extra_approval_token_hash`), `orders` (with immutable delivery/ETA/instruction/preference snapshots), `order_items`, and `order_status_history` (plus `alembic_version` and expanded snapshot-immutability triggers; see [docs/DATABASE.md](docs/DATABASE.md)).
 
 *(Planned later in Phase 5: chat session/message persistence and tool-call audit log tables.)*
 
@@ -232,15 +232,15 @@ sequenceDiagram
 - **Adopted C + T2 pricing & ETA:** Catalogue prices are all-inclusive (`Decimal` INR, `delivery_fee = platform_fee = tax = 0.00`); ETA = `prep_minutes + min(20, 2 * (quantity - 1)) + ceil(haversine_km * 1.3 * 60 / 25)` with no dispatch buffer (`DELIVERY_ROAD_FACTOR=1.3`, `DELIVERY_SPEED_KMH=25`). Earlier A + T0 fee/tax and 5-min dispatch assumptions are superseded (see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md)).
 - **Shared REST parity:** `GET /api/restaurants` (registered in `app.main`) delegates to the exact same `search_restaurants` service and `get_current_user` bearer auth as `/mcp`.
 - **Startup logging hygiene:** Application startup logs emit `database_configured=<bool>` only — zero database URLs (even sanitized).
-- **Tools (1 of 8 implemented; 7 remaining in Phases 3–4):**
-  1. `search_restaurants` *(implemented & verified locally + dev Neon loopback)*
-  2. `get_menu` *(planned)*
-  3. `add_to_cart` *(planned)*
-  4. `view_cart` *(planned)*
-  5. `preview_order` *(planned)*
-  6. `place_order` *(planned)*
-  7. `track_order` *(planned)*
-  8. `cancel_order` *(planned)*
+- **Tools (ALL 8 of 8 implemented & verified locally across SQLite, disposable PG 18 & dev Neon):**
+  1. `search_restaurants` *(implemented & verified)*
+  2. `get_menu` *(implemented & verified)*
+  3. `add_to_cart` *(implemented & verified — persistent `carts.constraint_*`, atomic `Cart.version` bump)*
+  4. `view_cart` *(implemented & verified — read-only live repricing + persisted order constraints)*
+  5. `preview_order` *(implemented & verified — CSPRNG `confirmation_id`, snapshots, distinct `extra_approval_token` above ₹2,000)*
+  6. `place_order` *(implemented & verified — `Cart → OrderConfirmation → Order` locks, materialized `clock_timestamp()` CTE redemption)*
+  7. `track_order` *(implemented & verified — serverless timestamp simulator, stored checkout ETA/delivery snapshots, `populate_existing=True`)*
+  8. `cancel_order` *(implemented & verified — `PLACED`/`ACCEPTED` only, terminal `CANCELLED`, post-lock `clock_timestamp()`)*
 - **Single write path:** Genie invokes these exact same tools through the MCP client using the authenticated user's bearer token. It never imports commerce write models directly.
 - **Deterministic server-side enforcement:**
   - `add_to_cart`: checks open shop, diet (`veg`, `jain` using explicit Jain flag, `eggetarian`, `nonveg`), independent allergen intersection, and projected budget (`total <= budget`). Increments `carts.version`.

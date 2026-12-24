@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -124,6 +124,16 @@ class Settings(BaseSettings):
     delivery_speed_kmh: float = Field(default=25.0, gt=0, allow_inf_nan=False)
     delivery_road_factor: float = Field(default=1.3, ge=1.0, allow_inf_nan=False)
 
+    # Order lifecycle simulation thresholds (seconds elapsed since placement).
+    order_stage_seconds_accepted: int = Field(default=30, ge=1)
+    order_stage_seconds_preparing: int = Field(default=90, ge=2)
+    order_stage_seconds_out_for_delivery: int = Field(default=180, ge=3)
+    order_stage_seconds_delivered: int = Field(default=300, ge=4)
+
+    # Order confirmation TTL and high-value extra-approval boundary.
+    confirmation_ttl_minutes: int = Field(default=10, ge=1, le=60)
+    extra_approval_threshold_inr: Decimal = Field(default=Decimal("2000.00"), ge=0)
+
     dataset_dir: str = "data/twiggy_genie_v1"
 
     # Auth, eval token, rate limiting, and MCP path settings.
@@ -180,6 +190,24 @@ class Settings(BaseSettings):
         if not value.strip():
             return ""
         return normalize_database_url(value)
+
+    @model_validator(mode="after")
+    def _validate_order_stage_thresholds(self) -> Settings:
+        if not (
+            self.order_stage_seconds_accepted
+            < self.order_stage_seconds_preparing
+            < self.order_stage_seconds_out_for_delivery
+            < self.order_stage_seconds_delivered
+        ):
+            raise ValueError(
+                "Order stage thresholds must be strictly increasing "
+                "(accepted < preparing < out_for_delivery < delivered)."
+            )
+        if self.extra_approval_threshold_inr != Decimal("2000.00"):
+            raise ValueError(
+                "EXTRA_APPROVAL_THRESHOLD_INR must remain 2000.00 to match the DB check constraint."
+            )
+        return self
 
     @property
     def safe_database_url(self) -> str:

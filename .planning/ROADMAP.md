@@ -12,9 +12,9 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
 - [x] **Phase 0.5: Repository Preparation (INSERTED)** - Local Git (`main`), `.gitignore`, `.env.example`, `README.md`, `ARCHITECTURE.md`, Codex audit integration, and CodeRabbit workflow check
 - [x] **Phase 1: Foundation, Schema & Seed Pipeline** - Backend scaffold, DB schema (`0001_commerce`, 14 tables), idempotent dataset seed (120/3,000/7/3,133), and shared DB contract
 - [x] **Phase 1.5: Integration Review Fixes & Branch Push (INSERTED)** - `/ready` schema/seed checks, `500` correlation ID, 6 city centroids, Ruff clean, CodeRabbit review, and pushed `feature/backend-foundation`
-- [ ] **Phase 2: Auth, Remote `/mcp` Vertical Slice & Early Smoke Test** - Auth/eval token, minimal Streamable HTTP `/mcp` with bearer auth, and early public deployment smoke test
-- [ ] **Phase 3: Safe Commerce, Cart, Confirmation & Guardrails** - Search/filter/ETA, cart management, `preview_order`/`place_order` atomic confirmation, diet/allergen/budget/₹2,000+/injection guardrails
-- [ ] **Phase 4: Order Lifecycle & All 8 MCP Tools** - Tracking simulator, terminal cancellation, `track_order`/`cancel_order`, full 8-tool typed schema check
+- [x] **Phase 2: Auth, Remote `/mcp` Vertical Slice & Early Smoke Test** - Local gate complete & merged (`7712254`); public Vercel HTTPS smoke deploy ready for owner
+- [x] **Phase 3: Safe Commerce, Cart, Confirmation & Guardrails** - All 8 MCP tools (`3A`–`3D`), `0002_checkout_context` on dev Neon, Phase 3B.3 `clock_timestamp()` CTE fix, atomic `Cart.version`, persistent cart constraints, ₹2,000/₹2,001 token gate, lifecycle & cancellation, PG 18 concurrency, CodeRabbit triage
+- [x] **Phase 4: Order Lifecycle & All 8 MCP Tools** - Delivered in Phase 3C/3D (`track_order`, `cancel_order`, exact 8 typed MCP schemas, terminal `CANCELLED`)
 - [ ] **Phase 5: Genie Agent, SSE Streaming & React UI** - Provider-independent LLM calling `/mcp`, multi-turn handling, explicit approvals, streaming chat, tool trace panel, live cart UI
 - [ ] **Phase 6: Live Evals, Real MCP Verification, Docs & Submission** - 25–40 intent eval run, external MCP client transcript, incognito & live checks, README/ARCHITECTURE/submission prep
 - [ ] **Phase 7: Bonus Features (Deferred)** - Hinglish first, then preference memory / pushed tracking / voice / suggestions only after core is live-verified
@@ -54,13 +54,22 @@ Plans:
 - [ ] `02-02`: Streamable HTTP `/mcp` vertical slice (`search_restaurants`) + C+T2 pricing/ETA + Vercel readiness + CodeRabbit `5/5` *(local gate done, `168/168`)*; **pending:** public Vercel HTTPS smoke test
 
 ### Phase 3: Safe Commerce, Cart, Confirmation & Guardrails
-**Goal**: Complete catalog search/filtering, ETA computation, closed-shop checks, cart operations, atomic single-use confirmation binding, ₹2,000/₹2,001 extra approval, diet/allergen/budget enforcement, and untrusted-data injection defense.
-**Depends on**: Phase 2
-**Requirements**: [COMM-02, COMM-03, COMM-04, COMM-05, MCP-03, MCP-04, GRD-01, GRD-02, GRD-03, GRD-04, GRD-05]
+**Goal**: Complete the remaining 7 MCP tools across tracks `3A` (menu & cart), `3B` (preview, atomic single-use confirmation & ₹2,000/₹2,001 gate), `3C` (timestamp-based order lifecycle & terminal cancellation), and `3D` (full 8-tool MCP E2E, two-session PG concurrency & CodeRabbit gate).
+**Depends on**: Phase 2 (`7712254` merged on `main`)
+**Requirements**: [COMM-02, COMM-03, COMM-04, COMM-05, COMM-06, MCP-02, MCP-03, MCP-04, GRD-01, GRD-02, GRD-03, GRD-04, GRD-05]
 **Success Criteria**:
   1. Closed restaurants and diet/allergen/budget violations are blocked on both `add_to_cart` and checkout recheck.
-  2. Every cart-item mutation (add, update quantity, remove) atomically increments `Cart.version` inside the same transaction, invalidating prior confirmations; `place_order` atomically rejects missing, invalid, expired, reused, wrong-user, or stale-cart confirmation IDs.
-  3. Orders at ₹2,000 succeed with normal confirmation; orders at ₹2,001 require explicit extra approval flag/step.
+  2. Every cart-item mutation (add, update quantity, remove, replace) atomically increments `Cart.version` inside the same transaction, invalidating prior confirmations; `place_order` atomically rejects missing, invalid, expired, reused, wrong-user, or stale-cart confirmation IDs (verified with concurrent independent PostgreSQL sessions).
+  3. Orders at ₹2,000.00 succeed with normal confirmation; orders at ₹2,000.01 / ₹2,001.00 require explicit extra approval.
+  4. Order lifecycle progresses monotonically `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` via DB timestamps, and `CANCELLED` is strictly terminal.
+  5. All 8 required MCP tools are discoverable at exact `/mcp` with typed input & output schemas.
+**Plans**: 4 plans (`03-01`..`03-04`)
+
+Plans:
+- [x] `03-01` (3A): Menu & cart management (`get_menu`, `add_to_cart`, `view_cart`) + multi-item ETA
+- [x] `03-02` (3B + 3B.3): Order preview & atomic confirmation checkout (`preview_order`, `place_order`) + `0002_checkout_context` + PG 18 race test
+- [x] `03-03` (3C): Serverless timestamp-based lifecycle & cancellation (`track_order`, `cancel_order`)
+- [x] `03-04` (3D): Integrated 8-tool MCP E2E, guardrail verification, dev Neon migration & CodeRabbit gate
 
 ### Phase 4: Order Lifecycle & All 8 MCP Tools
 **Goal**: Complete order status progression simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`), cancellation policy with terminal `CANCELLED` state, and expose all 8 MCP tools with complete typed input & output schemas.
@@ -104,9 +113,9 @@ Plans:
 | 0.5. Repository Preparation | 1/1 | Complete | 2026-12-24 |
 | 1. Foundation, Schema & Seed Pipeline | 2/2 (01-01 + Codex DB/seed done) | Complete | 2026-12-24 |
 | 1.5. Integration Review Fixes & Branch Push | 1/1 | Complete | 2026-12-24 |
-| 2. Auth, Remote `/mcp` Vertical Slice & Early Smoke Test | 1/2 (local gate `168/168` + CodeRabbit done; deploy pending) | In progress | - |
-| 3. Safe Commerce, Cart, Confirmation & Guardrails | 0/TBD | Not started | - |
-| 4. Order Lifecycle & All 8 MCP Tools | 0/TBD | Not started | - |
+| 2. Auth, Remote `/mcp` Vertical Slice & Early Smoke Test | 2/2 local merged (`7712254`); Vercel deploy checklist handed off | Complete (local) / Deploy pending | 2026-12-24 |
+| 3. Safe Commerce, Cart, Confirmation & Guardrails | 4/4 | Complete locally (`feature/commerce-orders`) | 2026-12-24 |
+| 4. Order Lifecycle & All 8 MCP Tools | Delivered in Phase 3 | Complete locally (`feature/commerce-orders`) | 2026-12-24 |
 | 5. Genie Agent, SSE Streaming & React UI | 0/TBD | Not started | - |
 | 6. Live Evals, Real MCP Verification, Docs & Submission | 0/TBD | Not started | - |
 | 7. Bonus Features (Deferred) | 0/TBD | Deferred | - |

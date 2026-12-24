@@ -93,7 +93,9 @@ def pg_auth_env(monkeypatch: pytest.MonkeyPatch) -> Generator[dict[str, Any], No
 
     with SessionLocal() as ro_db:
         ro_db.execute(text("SET TRANSACTION READ ONLY"))
-        assert ro_db.scalar(text("SELECT version_num FROM alembic_version")) == "0001_commerce"
+        assert (
+            ro_db.scalar(text("SELECT version_num FROM alembic_version")) == "0002_checkout_context"
+        )
         before_counts = _snapshot_counts(ro_db)
 
     assert before_counts["restaurants"] == 120

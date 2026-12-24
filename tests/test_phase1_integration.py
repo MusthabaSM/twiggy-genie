@@ -83,7 +83,7 @@ def development():
         pytest.fail("Unexpected environment for development review")
     with SessionLocal() as db:
         db.execute(text("SET TRANSACTION READ ONLY"))
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0001_commerce"
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "0002_checkout_context"
 
 
 def test_development_startup_and_seed(development, monkeypatch):

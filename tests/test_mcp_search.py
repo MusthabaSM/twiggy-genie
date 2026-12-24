@@ -7,6 +7,7 @@ import math
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from decimal import Decimal
 
 import httpx
@@ -27,6 +28,17 @@ from app.services.auth import rate_limiter
 from app.services.eta import delivery
 from app.services.seed import DATA, seed_database
 
+EXPECTED_TOOLS = [
+    "search_restaurants",
+    "get_menu",
+    "add_to_cart",
+    "view_cart",
+    "preview_order",
+    "place_order",
+    "track_order",
+    "cancel_order",
+]
+
 
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
@@ -38,6 +50,16 @@ def live(tmp_path_factory):
     factory = sessionmaker(engine, expire_on_commit=False, autoflush=False)
     with factory() as db:
         seed_database(db)
+    try:
+        with serve_mcp(factory) as running:
+            yield running
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def serve_mcp(factory):
+    """Run the stock app against a test-owned factory on an ephemeral HTTP port."""
     with pytest.MonkeyPatch.context() as patch, socket.socket() as sock:
         patch.setattr(session, "SessionLocal", factory)
         patch.setattr(settings, "database_url", "")
@@ -77,8 +99,7 @@ def live(tmp_path_factory):
             thread.join(timeout=8)
             rate_limiter.reset()
             assert not thread.is_alive()
-            assert engine.pool.checkedout() == 0
-            engine.dispose()
+            assert factory.kw["bind"].pool.checkedout() == 0
 
 
 def bearer(token):
@@ -104,7 +125,7 @@ async def invoke(base, token, arguments):
         init = await client.initialize()
         assert init.capabilities.tools is not None and get_id() is None
         tools = (await client.list_tools()).tools
-        assert [tool.name for tool in tools] == ["search_restaurants"]
+        assert [tool.name for tool in tools] == EXPECTED_TOOLS
         tool = tools[0]
         assert tool.inputSchema["additionalProperties"] is False
         assert "user_id" not in tool.inputSchema["properties"]

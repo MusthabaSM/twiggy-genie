@@ -136,7 +136,7 @@ Never commit `.env`, never paste secrets into docs/logs, and never expose backen
 ## 8. Development Database Usage (Neon Dev Branch)
 
 - Used for local development, integration tests (with `TWIGGY_REVIEW_TARGET=owner-confirmed-development`), and Vercel **Preview** deployments.
-- Already migrated to `0001_commerce` head with **14 application tables**, **120 restaurants**, **3,000 dishes**, **7 allergens**, and **3,133 dish-allergen links**.
+- Already migrated to **`0002_checkout_context` (head)** (upgraded from `0001_commerce` in Phase 3D) with **14 application tables**, **120 restaurants**, **3,000 dishes**, **7 allergens**, and **3,133 dish-allergen links**, plus expanded `orders` snapshot-immutability triggers.
 - Runtime uses the Neon **pooled** (`-pooler`) connection string with `sslmode=require`.
 - Migrations use the Neon **direct** (non-pooler) connection string temporarily in your local shell — never run migrations automatically inside Vercel requests.
 
@@ -153,7 +153,7 @@ Do **not** run these until the owner confirms the exact intended production bran
    $env:DATABASE_URL = "<paste-neon-prod-direct-url-locally>"
    try {
        .\.venv\Scripts\python.exe -B -m alembic upgrade head
-       .\.venv\Scripts\python.exe -B -m alembic current   # expect: 0001_commerce (head)
+       .\.venv\Scripts\python.exe -B -m alembic current   # expect: 0002_checkout_context (head)
        .\.venv\Scripts\python.exe -B -m alembic check     # expect: No new upgrade operations detected.
        .\.venv\Scripts\python.exe -B ..\scripts\seed_database.py
        .\.venv\Scripts\python.exe -B ..\scripts\seed_database.py  # idempotency check: 0 inserts
@@ -188,7 +188,10 @@ Exact paths that must remain intact (no `/api/mcp` rename, no trailing-slash red
 - `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`
 - `GET /api/profile`, `PATCH /api/profile`
 - `POST /api/eval/token`
-- `GET /api/restaurants` *(Phase 2B)*
+- `GET /api/restaurants` *(Phase 2B)*, `GET /api/restaurants/{restaurant_id}/menu` *(Phase 3B)*
+- `GET /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/{dish_id}`, `DELETE /api/cart/items/{dish_id}` *(Phase 3B)*
+- `GET /api/orders`, `GET /api/orders/{order_id}`, `POST /api/orders/{order_id}/cancel` *(Phase 3C)*
+- `POST /api/orders/preview`, `POST /api/orders/place` *(Phase 3B)*
 - `POST / GET / DELETE / OPTIONS /mcp` *(exact path, Streamable HTTP)*
 - `POST /api/chat/stream` *(Phase 5 SSE)*
 
@@ -232,7 +235,7 @@ Run once authorized after the first Vercel deployment:
 
 1. **Instant app rollback:** Vercel Dashboard → **Deployments** → select previous healthy Production deployment → **Promote to Production** (or **Instant Rollback**).
 2. **Git revert:** Revert the offending commit on `main` (never force-push or rewrite history) and let Vercel redeploy.
-3. **Database rollback:** Initial migration `0001_commerce` intentionally refuses destructive downgrades. Recover schema issues via reviewed forward migrations or Neon Point-in-Time Restore / branching (verify retention window on your Neon plan).
+3. **Database rollback:** Both `0001_commerce` and `0002_checkout_context` intentionally refuse destructive downgrades. Recover schema issues via reviewed forward migrations or Neon Point-in-Time Restore / branching (verify retention window on your Neon plan).
 
 ---
 

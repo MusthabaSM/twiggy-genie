@@ -1,12 +1,12 @@
 ---
 gsd_state_version: '1.0'
-status: planning
+status: verified_phase_3
 progress:
   total_phases: 10
-  completed_phases: 4
-  total_plans: 7
-  completed_plans: 6
-  percent: 40
+  completed_phases: 7
+  total_plans: 11
+  completed_plans: 11
+  percent: 70
 ---
 
 # Project State
@@ -16,16 +16,16 @@ progress:
 See: `.planning/PROJECT.md` (updated 2026-12-24)
 
 **Core value:** Deterministic server-side enforcement of auth, diet, allergen, budget, confirmation, and approval guardrails across one `/mcp` contract used by both external clients and Genie.
-**Current focus:** Phase 2.6B local gate passed (`168/168`, CodeRabbit `5/5` fixed) and pushed on `feature/auth-mcp` — awaiting owner review/merge to `main` & Vercel smoke deploy before Phase 3 (remaining 7 MCP tools + guardrails).
+**Current focus:** Phase 3D complete on `feature/commerce-orders` (`0002_checkout_context` applied to dev Neon, all 8 MCP tools, **`280/280` passed**, Ruff `71/71`, CodeRabbit 47 files / 9 findings triaged); ready for commit/push, owner merge review, Vercel deploy, and Phase 5 (Genie agent + React UI).
 
 ## Current Position
 
-Phase: 2 of 7 (Auth, Remote `/mcp` Vertical Slice & Early Smoke Test — Local gate complete)
-Plan: 1.5 of 2 (Phases 2A–2.6B local complete; public Vercel HTTPS smoke deploy pending)
-Status: Verified (`168/168` single complete run, `46/46` Ruff, `0001_commerce` head, CodeRabbit `5/5` fixed); ready to merge & deploy
-Last activity: 2026-12-24 — Completed Phase 2.6B (C+T2 policy sync, CodeRabbit review, full 168-test gate, branch push)
+Phase: 4 of 7 complete locally (Phases 3 & 4 delivered together in 3A–3D on `feature/commerce-orders`)
+Plan: 4 of 4 Phase 3 plans closed (`03-01`..`03-04`)
+Status: Phase 3D quality gate passed (`280 passed, 0 failed, 0 skipped, 1 warning in 188.50s`; Ruff `71/71` clean; `alembic` `0002_checkout_context (head)` on dev Neon)
+Last activity: 2026-12-24 — Migrated dev Neon to `0002_checkout_context`, ran CodeRabbit (47 files / 9 findings triaged), fixed 2 code + 4 doc findings, re-verified `280/280` tests, and synced docs
 
-Progress: [████░░░░░░] 40%
+Progress: [███████░░░] 70% (Phases 0–4 complete locally; Phases 5–7 remaining)
 
 ## Performance Metrics
 
@@ -61,14 +61,15 @@ Full log in `docs/DECISIONS.md`.
 
 ### Pending Todos
 
-None yet.
+- **Remaining deployment & Phase 5–6 work**: Production Neon migration (`0002_checkout_context` currently on dev Neon only), Vercel deployment & external MCP Inspector transcript, Genie LLM agent (`LLMProvider` + Gemini), React UI with SSE streaming, and 25–40 intent live evaluations.
+- **Deferred CodeRabbit item**: SQLite populated-table migration rebuilds with `PRAGMA foreign_keys=ON` in `0002_checkout_context` (PostgreSQL alters tables in place; dev Neon already upgraded cleanly).
 
 ### Blockers/Concerns
 
 - **Vercel deployment pending**: Vercel project not yet created/deployed; disable Deployment Protection on evaluator URL and confirm `PUBLIC_BASE_URL` / Neon **default production branch** target before any prod migration.
-- **Remaining 7 MCP tools**: Only `search_restaurants` is implemented; `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order` remain for Phases 3–4.
+- **8/8 MCP tools implemented & locally verified**: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 - **Docker optional**: Vercel is the finalized primary host; Docker CLI remains optional for local portability.
-- **Phase 3 mandatory invariant (preserved from CodeRabbit review)**: Every cart-item mutation (add, update quantity, remove) **must** atomically increment `Cart.version` inside the same transaction so prior `order_confirmations` become stale and fail `place_order`.
+- **Phase 3 invariant implemented**: Every effective cart mutation (including constraint updates and checkout clearing) atomically increments `Cart.version` inside the same transaction.
 - **Upstream warning**: Starlette `TestClient` emits `StarletteDeprecationWarning` recommending `httpx2` (documented, not suppressed).
 - **Deadline & 5-day commit ambiguity**: Public rules say 26 Dec 2026 11:59 PM IST; dashboard says 27 Dec 2026 11:59 PM IST and asks for commits across 5 days. Target 26 Dec and clarify with organizer (never backdate commits).
 
@@ -80,6 +81,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-24 15:49 IST
-Stopped at: Phase 2.6B complete on `feature/auth-mcp` (not merged to `main`, not deployed yet)
+Last session: 2026-12-24
+Stopped at: Phase 3D complete (`0002_checkout_context` on dev Neon, `280/280` passed, Ruff `71/71`, CodeRabbit 47 files / 9 triaged, docs synced) — committing and pushing `feature/commerce-orders` (do not merge to `main` yet)
 Resume file: None

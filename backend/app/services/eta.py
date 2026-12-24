@@ -1,6 +1,7 @@
 """Simulated ETA in whole minutes, including preparation and road travel."""
 
 import math
+from collections.abc import Iterable
 from decimal import Decimal
 
 from pydantic import Field
@@ -52,3 +53,14 @@ def eta_minutes(prep_minutes: int, travel_minutes: int, quantity: int = 1) -> in
     if prep_minutes <= 0 or quantity < 1 or travel_minutes < 0:
         raise ValueError("Invalid preparation, travel or quantity")
     return prep_minutes + min(20, 2 * (quantity - 1)) + travel_minutes
+
+
+def cart_eta_minutes(items: Iterable[tuple[int, int]], travel_minutes: int) -> int:
+    """Parallel preparation, a single batch adjustment and a single journey."""
+    longest = portions = 0
+    for prep, qty in items:
+        if type(qty) is not int or qty < 1 or prep < 1:
+            raise ValueError("Expected positive preparation and portion count.")
+        longest = max(longest, prep)
+        portions += qty
+    return eta_minutes(longest, travel_minutes, portions)
