@@ -115,7 +115,12 @@ def test_postgres_full_eval_mcp_rest_integration(monkeypatch: pytest.MonkeyPatch
         ro_db.execute(text("SET TRANSACTION READ ONLY"))
         config = Config(str(Path(__file__).resolve().parents[1] / "backend" / "alembic.ini"))
         head = ScriptDirectory.from_config(config).get_current_head()
-        assert ro_db.scalar(text("SELECT version_num FROM alembic_version")) == head
+        # Shared dev Neon intentionally stays at 0002_checkout_context during Phase 5B
+        # until migration 0003_agent_conversations is authorized for shared environments.
+        assert ro_db.scalar(text("SELECT version_num FROM alembic_version")) in {
+            "0002_checkout_context",
+            head,
+        }
         before = _counts(ro_db)
 
     assert (

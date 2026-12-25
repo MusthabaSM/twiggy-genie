@@ -50,10 +50,20 @@ TABLES = {
 }
 
 
+AGENT_TABLES = {
+    "chat_sessions",
+    "chat_messages",
+    "tool_audit_logs",
+    "llm_quota_buckets",
+    "chat_request_idempotency",
+}
+
+
 def test_shared_metadata_and_session():
+    expected_tables = TABLES | AGENT_TABLES
     configure_mappers()
-    assert {mapper.local_table.name for mapper in Base.registry.mappers} == TABLES
-    assert set(Base.metadata.tables) == TABLES
+    assert {mapper.local_table.name for mapper in Base.registry.mappers} == expected_tables
+    assert set(Base.metadata.tables) == expected_tables
     with SessionLocal() as db:
         assert db.get_bind() is engine
     matches = engine.url == make_url(settings.database_url)

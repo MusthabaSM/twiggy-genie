@@ -15,7 +15,7 @@ Build Twiggy Genie from a contract-first foundation into a deployed, MCP-verifie
 - [x] **Phase 2: Auth, Remote `/mcp` Vertical Slice & Early Smoke Test** - Local gate complete & merged (`7712254`); public Vercel HTTPS smoke deploy ready for owner
 - [x] **Phase 3: Safe Commerce, Cart, Confirmation & Guardrails** - All 8 MCP tools (`3A`–`3D`), `0002_checkout_context` on dev Neon, Phase 3B.3 `clock_timestamp()` CTE fix, atomic `Cart.version`, persistent cart constraints, ₹2,000/₹2,001 token gate, lifecycle & cancellation, PG 18 concurrency, CodeRabbit triage
 - [x] **Phase 4: Order Lifecycle & All 8 MCP Tools** - Delivered in Phase 3C/3D (`track_order`, `cancel_order`, exact 8 typed MCP schemas, terminal `CANCELLED`)
-- [ ] **Phase 5: Genie Agent, SSE Streaming & React UI** - Provider-independent LLM calling `/mcp`, multi-turn handling, explicit approvals, streaming chat, tool trace panel, live cart UI
+- [ ] **Phase 5: Genie Agent, SSE Streaming & React UI** - **5A–5C.5 locally checkpointed** on `feature/genie-agent` (`437/437` tests, `70/70` independent regressions, `0004` durable idempotency, CodeRabbit `76` files `CR_EXIT=0`, `FRONTEND_API_CONTRACT.md`, `23` live Gemini calls); `05-04`..`05-05` pending
 - [ ] **Phase 6: Live Evals, Real MCP Verification, Docs & Submission** - 25–40 intent eval run, external MCP client transcript, incognito & live checks, README/ARCHITECTURE/submission prep
 - [ ] **Phase 7: Bonus Features (Deferred)** - Hinglish first, then preference memory / pushed tracking / voice / suggestions only after core is live-verified
 
@@ -89,6 +89,15 @@ Plans:
   2. Multi-turn scenarios pass: "make it two" (with/without prior item), replacing paneer with a less spicy option, focused clarification, preview-then-approve, and extra prompt above ₹2,000.
   3. UI streams responses, tool-call traces, and live cart updates via SSE without full-page reloads.
 
+Plans (`05-01`..`05-05`, see [docs/AGENT_ARCHITECTURE.md](../docs/AGENT_ARCHITECTURE.md), [docs/CHAT_PROTOCOL.md](../docs/CHAT_PROTOCOL.md), [docs/AGENT_EVALUATION_PLAN.md](../docs/AGENT_EVALUATION_PLAN.md)):
+
+- [x] `05-01` (5A + 5A.5): Provider-independent `LLMProvider` (`mock`/`gemini`), authenticated `/mcp` client (loopback + `ASGITransport`), 8-tool schema converter, 14 `AgentEvent` models, prompt framing & **3 live Gemini free-tier calls succeeded** ([GEMINI_LIVE_VERIFICATION.md](../docs/GEMINI_LIVE_VERIFICATION.md))
+- [x] `05-02` (5B): `0003_agent_conversations`, 9-state machine, encrypted vault, shared DB quota, NL constraints, `ApprovalGate`, `GenieOrchestrator` (`312/312` tests, `12/20` live Gemini calls, CodeRabbit `18` fixed / `1` refuted)
+- [x] `05-03` (5C): `POST /api/chat/stream` & `GET /api/chat/sessions*` (14 canonical UTF-8 SSE events, single-task MCP cleanup, loopback Uvicorn verified, `8/12` live Gemini calls, `FRONTEND_API_CONTRACT.md`)
+- [x] `05-06` (5B.6 + 5C.5): Guardrail remediation (`45/25 → 70/70` independent), durable `0004_chat_request_idempotency`, pre-tool stream safety, CodeRabbit `76` files (`13` fixed / `3` refuted, `CR_EXIT=0`), path hygiene, **`437/437` full repo suite**, local commit checkpoint ([AGENT_GUARDRAIL_REMEDIATION.md](../docs/AGENT_GUARDRAIL_REMEDIATION.md))
+- [ ] `05-04` (5D): React + TS + Vite + Tailwind UI (chat, cards, tool trace, live cart, dual-step approval, tracker)
+- [ ] `05-05` (5E): Integrated agent + UI + `/mcp` verification & CodeRabbit gate
+
 ### Phase 6: Live Evals, Real MCP Verification, Docs & Submission
 **Goal**: Execute ≥25 (target 40) supplied intents against live deployment, capture external MCP client transcript, test incognito UI, document genuine failure/fix/regression, finalize all docs, and prepare submission package.
 **Depends on**: Phase 5
@@ -116,6 +125,6 @@ Plans:
 | 2. Auth, Remote `/mcp` Vertical Slice & Early Smoke Test | 2/2 local merged (`7712254`); Vercel deploy checklist handed off | Complete (local) / Deploy pending | 2026-12-24 |
 | 3. Safe Commerce, Cart, Confirmation & Guardrails | 4/4 | Complete locally (`feature/commerce-orders`) | 2026-12-24 |
 | 4. Order Lifecycle & All 8 MCP Tools | Delivered in Phase 3 | Complete locally (`feature/commerce-orders`) | 2026-12-24 |
-| 5. Genie Agent, SSE Streaming & React UI | 0/TBD | Not started | - |
+| 5. Genie Agent, SSE Streaming & React UI | 4/6 (`05-01`..`05-03`, `05-06` local done; live re-check, Neon `0003`, Vercel deploy & `5D–5E` pending) | In progress (`feature/genie-agent`) | - |
 | 6. Live Evals, Real MCP Verification, Docs & Submission | 0/TBD | Not started | - |
 | 7. Bonus Features (Deferred) | 0/TBD | Deferred | - |

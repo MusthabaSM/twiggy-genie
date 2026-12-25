@@ -49,8 +49,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 ## Current Implementation Status
 
-**Phase 3D (Complete Commerce Quality Gate) — Complete locally on `feature/commerce-orders` (not merged to `main`, not publicly deployed yet).**  
-All **eight mandatory MCP tools** (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`), persistent order-specific cart constraints (`0002_checkout_context` applied to **development Neon only**), atomic checkout with single-use confirmation IDs + distinct high-value approval above `₹2,000.00`, serverless timestamp-driven order lifecycle & terminal cancellation, REST commerce adapters, disposable PostgreSQL 18 concurrency tests, CodeRabbit review (`9` findings triaged), and Phase 3D regression verification are complete.
+**Backend production:** Live & read-only `/mcp` smoke-verified at `https://twiggy-genie-seven-delta.vercel.app` (`main` at `066a5a7`, `0002_checkout_context` on dev & prod Neon; see [docs/PRODUCTION_SMOKE_TEST.md](docs/PRODUCTION_SMOKE_TEST.md)).
+**Phase 5A–5C.5 (Genie Agent, Approvals, Streaming Chat, Guardrail Remediation & Durable Idempotency):** Implemented, CodeRabbit-reviewed (`76` files, `CR_EXIT=0`), verified locally, and checkpointed locally on `feature/genie-agent` (not yet pushed, merged, or deployed). **`437/437` repo tests passed (`0` failed, `0` skipped, `1` upstream warning)**, **`70/70` independent regressions passed**, **`32/32` baseline passed**, durable `client_request_id` idempotency (`0004_chat_request_idempotency` on disposable SQLite & PG 18), pre-tool & post-tool factual stream guards, and **`23` cumulative live Gemini free-tier calls** across 5A.5/5B/5C (zero live calls in 5B.6/5C.5). Shared dev & prod Neon remain intentionally at `0002_checkout_context`. See [docs/AGENT_GUARDRAIL_REMEDIATION.md](docs/AGENT_GUARDRAIL_REMEDIATION.md), [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), and [docs/GEMINI_LIVE_VERIFICATION.md](docs/GEMINI_LIVE_VERIFICATION.md).
 
 ### Completed
 - Project brief ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), unchanged) & dataset audit ([docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md), 6 byte-preserved files in `data/twiggy_genie_v1/`)
@@ -68,11 +68,14 @@ All **eight mandatory MCP tools** (`search_restaurants`, `get_menu`, `add_to_car
 - **Vercel deployment prep ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)):** `backend/.vercelignore`, DNS-rebinding protection with validated `PUBLIC_BASE_URL` / `VERCEL_*` / `MCP_ALLOWED_HOSTS`, serverless pool config (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=2`, `DB_POOL_RECYCLE=180`, `DB_POOL_PRE_PING=true`, `DB_CONNECT_TIMEOUT=10`)
 - **Pre-CodeRabbit Phase 3D verification:** **`280 passed, 0 failed, 0 skipped, 1 warning in 199.09s`** (isolated SQLite, disposable PG 18 concurrency, dev Neon PG integration & migration `0002_checkout_context`); Ruff clean (`71/71`); dataset validator exit `0` *(post-CodeRabbit-fix rerun recorded in [docs/SCORECARD.md](docs/SCORECARD.md))*
 
+- **Phase 5A + 5B Genie agent & orchestration (`backend/app/agent/`, `backend/app/services/{agent_store,approval_vault}.py`):** `google-genai==2.34.0`, `cryptography==51.0.1`, `LLMProvider` (`MockLLMProvider` + `GeminiProvider` defaulting to `gemini-3.5-flash-lite`), authenticated Streamable HTTP `McpToolClient` (zero direct DB imports, zero unsafe retries, redacted `data` vs untruncated `server_data`), JSON Schema 2020-12 converter across all 8 MCP schemas, `LLM_EXPOSED_MCP_TOOLS` (withholds `place_order`), 14 discriminated `AgentEvent` SSE models, `<untrusted_catalog_data>` prompt framing, additive `0003_agent_conversations` migration (verified on disposable SQLite & PG 18; Neon untouched), Fernet approval vault (`AGENT_APPROVAL_KEY`, UTF-8 constant-time binding verification), `SqlAlchemyConversationStore` (short transactions, optimistic `expected_version` turn lease), `DatabaseQuotaLimiter` (`12 RPM / 450 RPD / 6 RPM per user`), negation-safe NL constraints (`"spicy" -> >=4`, rating-separated deterministic rendering), dual `₹2,000.00` vs `> ₹2,000.00` `ApprovalGate`, `GenieOrchestrator` (`PREVIEW_ONLY_TURN_GUARD`, `READ_ONLY_TURN_GUARD`, `120s/15s` deadline, post-write reconciliation), and **CodeRabbit `19` findings triaged (`18` fixed, `1` refuted)**.
+
+- **Phase 5C Streaming Chat & Conversation APIs (`backend/app/api/chat.py`, `backend/app/schemas/chat.py`, [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md)):** Implemented & locally verified — `POST /api/chat/stream` (UTF-8 SSE, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, `: keep-alive` every `15s`, single owning producer task preserving `McpToolClient` LIFO cleanup, non-blocking `anyio.to_thread.run_sync` auth checked before `vault_factory`, slow-consumer frame preservation), `GET /api/chat/sessions`, `GET /api/chat/sessions/{conversation_id}`, and `GET /api/chat/sessions/{conversation_id}/messages` (paginated, zero `tool_audit`, zero ciphertexts/thought signatures). Also hardened `agent_store.py` with `America/Los_Angeles` Pacific daily quota buckets, atomic SQLite lease/approval `UPDATE`s, and `version` bump on error lease release.
+
 ### Planned (Not Yet Implemented)
-- **Public Vercel deployment & remote external MCP Inspector / Claude Desktop / Cursor transcript** (not deployed yet!)
-- **Production Neon database migration** (`0002_checkout_context` applied to dev Neon only)
-- Interchangeable `LLMProvider` with initial Gemini integration & Genie orchestrator (Phase 5)
-- React + TypeScript + Vite + Tailwind web UI with SSE chat, tool trace panel & live cart panel (Phase 5)
+- **Phase 5B.6 offline guardrail remediation complete** ([docs/AGENT_GUARDRAIL_REMEDIATION.md](docs/AGENT_GUARDRAIL_REMEDIATION.md)); **pending:** live Gemini re-check on hardened orchestrator, **Neon `0003_agent_conversations` migration & Vercel `AGENT_APPROVAL_KEY`**, **Phase 5D** React + TypeScript + Vite + Tailwind web UI, and **Phase 5E** integrated agent/UI verification
+- **Multi-turn & live guardrail agent evaluations** (initial 3-call free-tier Gemini smoke verified in Phase 5A.5; full 25–40 intent evals remain for Phase 6)
+- **Production mutating order E2E & external GUI MCP client transcript** (MCP Inspector / Claude Desktop / Cursor)
 - Live E2E eval harness (25–40 intents) & final submission package (Phase 6)
 - Optional bonus features (Hinglish first, deferred until core passes live verification)
 
@@ -170,10 +173,10 @@ Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 
 | Phase 0.5 | Repository Preparation | Complete |
 | Phase 1 | Foundation, Schema, Contracts & Seed Pipeline | Complete (`feature/backend-foundation`) |
 | Phase 1.5 | Integration Review Fixes, CodeRabbit & Branch Push | Complete (merged `d4e6f75`) |
-| Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Local complete (merged `7712254`); Vercel deploy pending |
-| Phase 3 | Commerce, Cart, Atomic Confirmation, Guardrails & Order Lifecycle (All 8 MCP Tools) | Complete locally (`feature/commerce-orders`, Phase 3D gate) |
-| Phase 4 | Remaining Public Smoke / Hardening (if split from 3C) | Lifecycle & all 8 MCP tools delivered in Phase 3; deploy pending |
-| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | Not started |
+| Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Complete (merged `7712254`) |
+| Phase 3 | Commerce, Cart, Atomic Confirmation, Guardrails & Order Lifecycle (All 8 MCP Tools) | Complete (merged `066a5a7`; prod Neon migrated & read-only `/mcp` smoke-verified) |
+| Phase 4 | Order Lifecycle & All 8 MCP Tools | Delivered in Phase 3 |
+| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | **5A–5C.5 locally checkpointed** (`feature/genie-agent`, `437/437` tests, `70/70` independent, `0004` local, `23` live Gemini calls; Neon `0003`+`0004`/Vercel/5D–5E pending) |
 | Phase 6 | Live Evals (25–40 intents), External MCP Transcript, Docs & Submission | Not started |
 | Phase 7 | Bonus Features (Hinglish priority) | Deferred |
 

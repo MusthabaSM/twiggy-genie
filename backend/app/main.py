@@ -16,6 +16,7 @@ from starlette.routing import BaseRoute, Match, NoMatchFound
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.auth import router as auth_router
+from app.api.chat import router as chat_router
 from app.api.commerce import router as commerce_router
 from app.api.health import router as health_router
 from app.api.orders import router as orders_router
@@ -166,6 +167,7 @@ def create_app(mcp_integration: McpIntegration | None = None) -> FastAPI:
     application.include_router(restaurants_router)
     application.include_router(commerce_router)
     application.include_router(orders_router)
+    application.include_router(chat_router)
 
     if active_mcp is not None:
         exact_mcp_path = settings.mcp_path.rstrip("/") or "/mcp"

@@ -118,7 +118,7 @@ Never commit `.env`, never paste secrets into docs/logs, and never expose backen
 | `ORDER_STAGE_SECONDS_*` | `30/90/180/300` | Phase 4+ | `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED` intervals. |
 | `LLM_PROVIDER` | `gemini` | Phase 5+ | Interchangeable provider selector. |
 | `GEMINI_API_KEY` | *(secret)* | Phase 5+ (Backend ONLY) | Mark **Sensitive**. **Never** prefix with `VITE_`. |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Phase 5+ | Confirm exact model ID & pricing before Phase 6 evals. |
+| `LLM_MODEL` (alias `GEMINI_MODEL`) | `gemini-3.5-flash-lite` | Phase 5+ | Verified accessible on free-tier Google AI Studio project (`gemini-2.5-flash` deprecated / auto-routes). Confirm pricing before paid use. |
 | `OPENAI_API_KEY` / `OPENAI_MODEL` / `OPENAI_BASE_URL` | *(empty)* | Optional | Only if switching LLM provider away from Gemini. |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | *(empty)* | Optional | Only if switching LLM provider away from Gemini. |
 
@@ -293,3 +293,13 @@ The organizer requires the submitted URL to remain online through **31 January 2
 - **Neon limits:** Verify storage, CU-hours, active compute hours, autosuspend wake latency, and project expiration rules on your Neon plan so the production database is not paused/exhausted during organizer hidden MCP grading.
 - **Gemini API quota:** Monitor API quota and spend caps before running the 25–40 intent eval suite and leaving the live demo accessible through 31 Jan 2027.
 - **Monitoring:** Periodically verify `/health` and `/ready` (and avoid deploying breaking edits after submission lock). Keep secrets rotatable without changing URLs.
+
+---
+
+## 19. Phase 5C / 5C.5 Streaming Chat Deployment Requirements (Not Yet Deployed)
+
+Before deploying `POST /api/chat/stream` and `GET /api/chat/sessions*` to Vercel:
+1. **Database migrations (`0003_agent_conversations` + `0004_chat_request_idempotency`):** Run `alembic upgrade head` (forward-only) on dev Neon (Preview) and prod Neon (Production) **only after** owner authorizes shared-database migrations. Both shared Neon branches currently remain at `0002_checkout_context`. Running only `0003` would break `client_request_id` idempotency requests because `0004_chat_request_idempotency` is required by `backend/app/api/chat.py`.
+2. **Backend-only environment variables:** Set **`AGENT_APPROVAL_KEY`** (valid Fernet key, Sensitive — never `VITE_*`) and **`GEMINI_API_KEY`** (Sensitive — never `VITE_*`) on Preview and Production before enabling `/api/chat/stream`. Missing `AGENT_APPROVAL_KEY` returns HTTP `503 APPROVAL_VAULT_UNCONFIGURED` to authenticated callers without blocking `/health`, `/ready`, or `/mcp`.
+3. **Optional quota overrides:** Defaults enforce `AGENT_RPM_LIMIT=12`, `AGENT_RPD_LIMIT=450` (Pacific `America/Los_Angeles` day key), `AGENT_USER_RPM_LIMIT=6`, `AGENT_TURN_DEADLINE_SECONDS=120`, and `AGENT_CLEANUP_RESERVE_SECONDS=15` (under Fluid Compute Hobby's `300s` default `maxDuration`).
+4. **Proxy/SSE headers:** Endpoint sends `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, UTF-8 (`ensure_ascii=False`), and `: keep-alive\n\n` every `15s`. Verify unbuffered streaming on a Vercel Preview deployment before switching Production.

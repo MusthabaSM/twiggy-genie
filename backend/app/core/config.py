@@ -134,6 +134,39 @@ class Settings(BaseSettings):
     confirmation_ttl_minutes: int = Field(default=10, ge=1, le=60)
     extra_approval_threshold_inr: Decimal = Field(default=Decimal("2000.00"), ge=0)
 
+    # Phase 5A/5B agent, LLM provider, encrypted approval vault & shared quota settings.
+    llm_provider: str = Field(
+        default="gemini",
+        validation_alias=AliasChoices("LLM_PROVIDER", "llm_provider"),
+    )
+    llm_model: str = Field(
+        default="gemini-3.5-flash-lite",
+        validation_alias=AliasChoices("LLM_MODEL", "GEMINI_MODEL", "llm_model"),
+    )
+    gemini_api_key: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("GEMINI_API_KEY", "gemini_api_key"),
+    )
+    agent_approval_key: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("AGENT_APPROVAL_KEY", "agent_approval_key"),
+    )
+    llm_timeout_seconds: float = Field(default=30.0, gt=0, le=120, allow_inf_nan=False)
+    agent_turn_deadline_seconds: float = Field(default=120.0, gt=5, le=240, allow_inf_nan=False)
+    agent_cleanup_reserve_seconds: float = Field(default=15.0, ge=1, le=60, allow_inf_nan=False)
+    agent_max_tool_iterations: int = Field(default=8, ge=1, le=20)
+    agent_max_output_tokens: int = Field(default=1024, ge=64, le=8192)
+    agent_max_tool_result_chars: int = Field(default=16000, ge=1000, le=100000)
+    agent_session_ttl_hours: int = Field(default=24, ge=1, le=720)
+    agent_max_history_messages: int = Field(default=20, ge=4, le=100)
+    agent_rpm_limit: int = Field(default=12, ge=1, le=1000)
+    agent_rpd_limit: int = Field(default=450, ge=1, le=100000)
+    agent_user_rpm_limit: int = Field(default=6, ge=1, le=1000)
+    mcp_timeout_seconds: float = Field(default=20.0, gt=0, le=120, allow_inf_nan=False)
+    mcp_internal_base_url: str | None = Field(default=None)
+
     dataset_dir: str = "data/twiggy_genie_v1"
 
     # Auth, eval token, rate limiting, and MCP path settings.
@@ -180,6 +213,46 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _validate_llm_provider(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("LLM_PROVIDER must be a string.")
+        normalized = value.strip().lower()
+        if not normalized:
+            return "gemini"
+        if normalized not in {"gemini", "mock"}:
+            raise ValueError(f"Unsupported LLM_PROVIDER '{normalized}'. Supported: gemini, mock.")
+        return normalized
+
+    @field_validator("llm_model", mode="before")
+    @classmethod
+    def _validate_llm_model(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "gemini-3.5-flash-lite"
+        return value.strip()
+
+    @field_validator("mcp_internal_base_url", mode="before")
+    @classmethod
+    def _validate_mcp_internal_base_url(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("MCP_INTERNAL_BASE_URL must be a string.")
+        stripped = value.strip()
+        if not stripped:
+            return None
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("MCP_INTERNAL_BASE_URL must be an absolute http/https URL.")
+        if parsed.username is not None or parsed.password is not None or "*" in parsed.netloc:
+            raise ValueError(
+                "MCP_INTERNAL_BASE_URL must not contain credentials or wildcard hosts."
+            )
+        return stripped.rstrip("/")
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _validate_database_url(cls, value: Any) -> str:
@@ -206,6 +279,11 @@ class Settings(BaseSettings):
         if self.extra_approval_threshold_inr != Decimal("2000.00"):
             raise ValueError(
                 "EXTRA_APPROVAL_THRESHOLD_INR must remain 2000.00 to match the DB check constraint."
+            )
+        if self.agent_cleanup_reserve_seconds >= self.agent_turn_deadline_seconds:
+            raise ValueError(
+                "AGENT_CLEANUP_RESERVE_SECONDS must be strictly less than "
+                "AGENT_TURN_DEADLINE_SECONDS."
             )
         return self
 

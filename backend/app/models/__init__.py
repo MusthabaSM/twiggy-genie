@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, DateTime, Index, Integer, Numeric, String, func
+from sqlalchemy import JSON, Boolean, DateTime, Index, Integer, Numeric, String, Text, func
 from sqlalchemy import CheckConstraint as Check
 from sqlalchemy import ForeignKey as FK
 from sqlalchemy import ForeignKeyConstraint as Composite
@@ -277,4 +277,139 @@ class OrderStatusHistory(Entity, Base):
         Check(STATUS, name="status"),
         Unique("order_id", "status"),
         Index("ix_timeline", "order_id", "created_at"),
+    )
+
+
+CHAT_STATES = (
+    "state IN ('IDLE','DISCOVERING','AWAITING_CLARIFICATION','AWAITING_SELECTION',"
+    "'CART_ACTIVE','AWAITING_CONFIRMATION','AWAITING_EXTRA_APPROVAL','ORDER_PLACED','TRACKING')"
+)
+
+
+class ChatSession(Entity, Base):
+    """Serverless-safe persistent Genie conversation state and encrypted approval vault."""
+
+    __tablename__ = "chat_sessions"
+    user_id: Mapped[UUID] = col(FK("users.id"), index=True)
+    title: Mapped[str | None] = col(String(120))
+    state: Mapped[str] = col(String(32), server_default="IDLE")
+    version: Mapped[int] = col(Integer, server_default="1")
+    active_turn_id: Mapped[UUID | None]
+    turn_lease_expires_at: Mapped[datetime | None] = col(TIME)
+    active_order_id: Mapped[UUID | None] = col(FK("orders.id"))
+    last_cart_version: Mapped[int | None] = col(Integer)
+    constraints_json: Mapped[dict[str, Any] | None] = col(JSON)
+    display_context_json: Mapped[dict[str, Any] | None] = col(JSON)
+    pending_clarification_json: Mapped[dict[str, Any] | None] = col(JSON)
+    # Encrypted confirmation vault (Fernet with AGENT_APPROVAL_KEY); never sent to LLM or UI.
+    pending_preview_ref: Mapped[UUID | None] = col(unique=True)
+    pending_confirmation_id_enc: Mapped[str | None] = col(Text)
+    pending_extra_approval_token_enc: Mapped[str | None] = col(Text)
+    pending_cart_version: Mapped[int | None] = col(Integer)
+    pending_total: Mapped[Decimal | None] = col(MONEY)
+    pending_delivery_address: Mapped[str | None] = col(Text)
+    pending_restaurant_id: Mapped[str | None] = col(String(4))
+    pending_requires_extra_approval: Mapped[bool] = col(Boolean, server_default="false")
+    pending_stage: Mapped[str | None] = col(String(32))
+    pending_expires_at: Mapped[datetime | None] = col(TIME)
+    pending_constraints_hash: Mapped[str | None] = col(String(64))
+    expires_at: Mapped[datetime | None] = col(TIME, index=True)
+    updated_at: Mapped[datetime] = col(TIME, server_default=func.now(), onupdate=func.now())
+    __table_args__ = (
+        Check(CHAT_STATES, name="state"),
+        Check("version>0", name="version"),
+        Check(
+            "pending_stage IS NULL OR pending_stage IN ('initial','high_value')",
+            name="pending_stage",
+        ),
+        Check(
+            "pending_stage IS NULL OR ("
+            "pending_preview_ref IS NOT NULL AND "
+            "pending_confirmation_id_enc IS NOT NULL AND "
+            "pending_expires_at IS NOT NULL AND "
+            "pending_total IS NOT NULL AND pending_total>0)",
+            name="pending_binding",
+        ),
+        Check(
+            "pending_constraints_hash IS NULL OR length(pending_constraints_hash)=64",
+            name="constraints_hash_len",
+        ),
+        Index("ix_chat_sessions_user_updated", "user_id", "updated_at"),
+    )
+
+
+class ChatMessage(Entity, Base):
+    """Sanitized ordered transcript message for multi-turn reload (zero secrets)."""
+
+    __tablename__ = "chat_messages"
+    session_id: Mapped[UUID] = col(FK("chat_sessions.id"), index=True)
+    seq: Mapped[int] = col(Integer)
+    role: Mapped[str] = col(String(24))
+    content: Mapped[str] = col(Text)
+    structured_payload: Mapped[dict[str, Any] | None] = col(JSON)
+    __table_args__ = (
+        Unique("session_id", "seq"),
+        Check("seq>=0", name="seq"),
+        Check("role IN ('user','assistant','system_notice')", name="role"),
+    )
+
+
+class ToolAuditLog(Entity, Base):
+    """Sanitized audit trail and token/latency record for Genie and MCP tool calls."""
+
+    __tablename__ = "tool_audit_logs"
+    user_id: Mapped[UUID] = col(FK("users.id"), index=True)
+    session_id: Mapped[UUID | None] = col(FK("chat_sessions.id"), index=True)
+    turn_id: Mapped[UUID | None]
+    source: Mapped[str] = col(String(24))
+    tool_name: Mapped[str] = col(String(64))
+    ok: Mapped[bool] = col(Boolean)
+    error_code: Mapped[str | None] = col(String(64))
+    latency_ms: Mapped[int] = col(Integer)
+    sanitized_args: Mapped[dict[str, Any] | None] = col(JSON)
+    sanitized_summary: Mapped[dict[str, Any] | None] = col(JSON)
+    model_id: Mapped[str | None] = col(String(80))
+    input_tokens: Mapped[int | None] = col(Integer)
+    output_tokens: Mapped[int | None] = col(Integer)
+    total_tokens: Mapped[int | None] = col(Integer)
+    __table_args__ = (
+        Check("source IN ('genie','mcp_external')", name="source"),
+        Check("latency_ms>=0", name="latency"),
+    )
+
+
+class LlmQuotaBucket(Base):
+    """Shared database-backed LLM request counter safe across serverless instances."""
+
+    __tablename__ = "llm_quota_buckets"
+    scope_key: Mapped[str] = col(String(120), primary_key=True)
+    window_expires_at: Mapped[datetime] = col(TIME, index=True)
+    request_count: Mapped[int] = col(Integer, server_default="0")
+    __table_args__ = (Check("request_count>=0", name="nonneg"),)
+
+
+CHAT_REQUEST_STATUSES = "status IN ('in_progress','completed','failed_uncertain','failed_safe')"
+
+
+class ChatRequestIdempotency(Base):
+    """Durable per-user client_request_id ledger preventing duplicate chat mutations."""
+
+    __tablename__ = "chat_request_idempotency"
+    user_id: Mapped[UUID] = col(FK("users.id"), primary_key=True)
+    client_request_id: Mapped[str] = col(String(64), primary_key=True)
+    request_hash: Mapped[str] = col(String(64))
+    conversation_id: Mapped[UUID | None] = col(FK("chat_sessions.id"), index=True)
+    status: Mapped[str] = col(String(24))
+    attempt_token: Mapped[UUID | None]
+    wrote_mutation: Mapped[bool] = col(Boolean, server_default="false")
+    response_events_json: Mapped[list[dict[str, Any]] | None] = col(JSON)
+    error_code: Mapped[str | None] = col(String(64))
+    http_status: Mapped[int | None] = col(Integer)
+    lease_expires_at: Mapped[datetime] = col(TIME, index=True)
+    created_at: Mapped[datetime] = col(TIME, server_default=func.now())
+    updated_at: Mapped[datetime] = col(TIME, server_default=func.now(), onupdate=func.now())
+    expires_at: Mapped[datetime] = col(TIME, index=True)
+    __table_args__ = (
+        Check("length(request_hash)=64", name="hash_len"),
+        Check(CHAT_REQUEST_STATUSES, name="status"),
     )
