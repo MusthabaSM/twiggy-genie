@@ -10,6 +10,26 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.agent.contracts import ConversationState
 from app.agent.state import ApprovalAction
+from app.schemas.menu import DishId, RestaurantId
+from app.schemas.orders import OrderSummary
+
+
+class RecommendationAction(BaseModel):
+    """A card is a single capability. No catalogue prose or arbitrary arguments."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation: Literal["menu", "details", "alternatives", "add_one"]
+    restaurant_id: RestaurantId
+    dish_id: DishId | None = None
+
+    @model_validator(mode="after")
+    def check_target(self) -> Self:
+        if (self.operation == "menu") != (self.dish_id is None):
+            raise ValueError("Only menu actions omit the dish ID.")
+        return self
+
+    def label(self) -> str:
+        return f"[card {self.operation} {self.restaurant_id} {self.dish_id or ''}]"
 
 
 class ChatStreamRequest(BaseModel):
@@ -26,6 +46,15 @@ class ChatStreamRequest(BaseModel):
         max_length=2000,
         description="Natural-language user turn text (max 2,000 characters).",
     )
+    recommendation_action: RecommendationAction | None = None
+    display_text: str | None = Field(
+        default=None,
+        max_length=500,
+        description=(
+            "Optional customer-facing user bubble label for structured UI button actions; "
+            "never replaces authoritative message content used for tool execution."
+        ),
+    )
     approval_action: ApprovalAction | None = Field(
         default=None,
         description="Structured UI button action bound to a server-issued preview_ref UUID.",
@@ -37,7 +66,7 @@ class ChatStreamRequest(BaseModel):
         description="Optional client correlation identifier for request tracing.",
     )
 
-    @field_validator("message", mode="before")
+    @field_validator("message", "display_text", mode="before")
     @classmethod
     def _normalize_message(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -49,8 +78,10 @@ class ChatStreamRequest(BaseModel):
     def _require_message_or_action(self) -> Self:
         has_msg = bool(self.message)
         has_action = self.approval_action is not None
-        if has_msg == has_action:
-            raise ValueError("Provide exactly one of non-empty message or approval_action.")
+        if sum((has_msg, has_action, self.recommendation_action is not None)) != 1:
+            raise ValueError("Provide exactly one message, approval or recommendation action.")
+        if self.display_text is not None and has_action:
+            raise ValueError("display_text is only valid when message is provided.")
         return self
 
 
@@ -127,3 +158,21 @@ class ChatSessionDetailResponse(BaseModel):
     messages: list[ChatMessageItem] = Field(default_factory=list)
     messages_total: int = Field(ge=0)
     messages_has_more: bool
+
+
+class CheckoutStatusResponse(BaseModel):
+    """Authoritative read-only correlation result for a checkout attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["confirmed", "high_value_required", "not_placed", "uncertain"]
+    correlation_source: Literal[
+        "idempotency_event",
+        "confirmation_digest",
+        "idempotency_status",
+        "none",
+    ]
+    conversation_id: UUID | None = None
+    order: OrderSummary | None = None
+    pending_preview: dict[str, Any] | None = None
+    error_code: str | None = None

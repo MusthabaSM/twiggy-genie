@@ -45,6 +45,8 @@ from app.schemas.chat import (
     ChatSessionDetailResponse,
     ChatSessionListResponse,
     ChatStreamRequest,
+    CheckoutStatusResponse,
+    RecommendationAction,
 )
 from app.services.agent_store import (
     DatabaseQuotaLimiter,
@@ -164,6 +166,8 @@ async def _run_turn_producer(
     user_id: UUID,
     bearer_token: str,
     user_message: str,
+    user_display_text: str | None = None,
+    recommendation_action: RecommendationAction | None = None,
     conversation_id: UUID | None,
     approval_action: Any,
     profile_budget: Any,
@@ -180,6 +184,7 @@ async def _run_turn_producer(
     last_error_code: str | None = None
     cancelled = False
     mut_marked = False
+    place_order_attempted = False
     attached_conv = False
     captured_events: list[dict[str, Any]] = []
     last_conv_id = conversation_id or uuid4()
@@ -191,7 +196,6 @@ async def _run_turn_producer(
 
     async def _mark_mutating() -> None:
         nonlocal mut_marked
-        mut_marked = True
         if client_request_id and request_hash and store is not None:
             await anyio.to_thread.run_sync(
                 lambda: store.mark_request_mutating(
@@ -201,6 +205,27 @@ async def _run_turn_producer(
                     attempt_token=attempt_token,
                 )
             )
+        mut_marked = True
+
+    async def _record_place_order_attempt(
+        conv_id: UUID, preview_ref: UUID, confirmation_digest: str
+    ) -> None:
+        nonlocal mut_marked, place_order_attempted, attached_conv
+        if client_request_id and request_hash and store is not None:
+            await anyio.to_thread.run_sync(
+                lambda: store.record_checkout_attempt_correlation(
+                    user_id=user_id,
+                    client_request_id=client_request_id,
+                    request_hash=request_hash,
+                    conversation_id=conv_id,
+                    preview_ref=preview_ref,
+                    confirmation_digest=confirmation_digest,
+                    attempt_token=attempt_token,
+                )
+            )
+        mut_marked = True
+        place_order_attempted = True
+        attached_conv = True
 
     def _capture(ev: BaseAgentEvent) -> None:
         nonlocal saw_error, last_error_code
@@ -217,10 +242,15 @@ async def _run_turn_producer(
             user_id=user_id,
             bearer_token=bearer_token,
             user_message=user_message,
+            user_display_text=user_display_text,
+            **({"recommendation_action": recommendation_action} if recommendation_action else {}),
             conversation_id=conversation_id,
             approval_action=approval_action,
             profile_budget=profile_budget,
             on_before_mutation=_mark_mutating if (client_request_id and request_hash) else None,
+            on_before_place_order=(
+                _record_place_order_attempt if (client_request_id and request_hash) else None
+            ),
         )
         # Pull first event BEFORE StreamingResponse headers are sent so 404/409/410 stay HTTP!
         first_ev = await anext(gen)
@@ -299,7 +329,8 @@ async def _run_turn_producer(
             await _put_frame(queue, encode_agent_event_sse(done_ev))
     except Exception as exc:
         saw_error = True
-        last_error_code = "INTERNAL_ERROR"
+        # Only report PLACE_ORDER_AMBIGUOUS once place_order correlation was actually attempted.
+        last_error_code = "PLACE_ORDER_AMBIGUOUS" if place_order_attempted else "INTERNAL_ERROR"
         logger.error(
             "Chat stream failed unexpectedly: %s (%s)",
             type(exc).__name__,
@@ -319,8 +350,13 @@ async def _run_turn_producer(
             conversation_id=last_conv_id,
             turn_id=last_turn_id,
             seq=last_seq + 1,
-            code="INTERNAL_ERROR",
-            message="Streaming failed unexpectedly. Refresh your cart or orders before retrying.",
+            code=last_error_code,
+            message=(
+                "We couldn't confirm the final status after placement began. "
+                "Do not retry automatically; check your order status first."
+                if place_order_attempted
+                else "Streaming failed unexpectedly. Refresh your cart or orders before retrying."
+            ),
             retryable=False,
         )
         _capture(err_ev)
@@ -356,17 +392,19 @@ async def _run_turn_producer(
             else:
                 final_status = "failed_safe"
             with contextlib.suppress(Exception):
-                store.finalize_request_id(
-                    user_id=user_id,
-                    client_request_id=client_request_id,
-                    request_hash=request_hash,
-                    status=final_status,
-                    attempt_token=attempt_token,
-                    response_events=captured_events if final_status == "completed" else None,
-                    error_code=last_error_code,
-                    http_status=200 if ready_fut.done() and not ready_fut.cancelled() else None,
-                    wrote_mutation=mut_marked,
-                    conversation_id=last_conv_id if attached_conv else None,
+                await anyio.to_thread.run_sync(
+                    lambda: store.finalize_request_id(
+                        user_id=user_id,
+                        client_request_id=client_request_id,
+                        request_hash=request_hash,
+                        status=final_status,
+                        attempt_token=attempt_token,
+                        response_events=captured_events if final_status == "completed" else None,
+                        error_code=last_error_code,
+                        http_status=200 if ready_fut.done() and not ready_fut.cancelled() else None,
+                        wrote_mutation=mut_marked,
+                        conversation_id=last_conv_id if attached_conv else None,
+                    )
                 )
         if log_token is not None:
             request_id_ctx.reset(log_token)
@@ -426,8 +464,13 @@ async def stream_chat(
             approval_action=(
                 payload.approval_action.model_dump(mode="json")
                 if payload.approval_action is not None
-                else None
+                else (
+                    payload.recommendation_action.model_dump(mode="json")
+                    if payload.recommendation_action
+                    else None
+                )
             ),
+            display_text=payload.display_text,
         )
         claim = await anyio.to_thread.run_sync(
             lambda: store.claim_request_id(
@@ -509,7 +552,11 @@ async def stream_chat(
             ready_fut=ready_fut,
             user_id=user_id,
             bearer_token=raw_token,
-            user_message=payload.message or "",
+            user_message=payload.recommendation_action.label()
+            if payload.recommendation_action
+            else payload.message or "",
+            recommendation_action=payload.recommendation_action,
+            user_display_text=payload.display_text,
             conversation_id=payload.conversation_id,
             approval_action=payload.approval_action,
             profile_budget=default_budget,
@@ -596,6 +643,31 @@ def get_chat_session(
         messages_offset=messages_offset,
     )
     return ChatSessionDetailResponse.model_validate(data)
+
+
+@router.get(
+    "/checkout-status",
+    response_model=CheckoutStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Read-only exact server-side correlation for a checkout client_request_id",
+)
+def get_checkout_status(
+    client_request_id: Annotated[
+        str, Query(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
+    ],
+    conversation_id: UUID | None = None,
+    preview_ref: UUID | None = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    store: SqlAlchemyConversationStore = Depends(get_chat_store),  # noqa: B008
+) -> CheckoutStatusResponse:
+    user_id, _, _ = _authenticate_short_session(authorization)
+    data = store.resolve_checkout_status(
+        user_id=user_id,
+        client_request_id=client_request_id,
+        conversation_id=conversation_id,
+        preview_ref=preview_ref,
+    )
+    return CheckoutStatusResponse.model_validate(data)
 
 
 @router.get(

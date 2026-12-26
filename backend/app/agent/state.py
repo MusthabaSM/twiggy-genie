@@ -144,6 +144,16 @@ def compute_constraints_hash(constraints: dict[str, Any] | None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def compute_confirmation_correlation_digest(confirmation_id: str | UUID) -> str:
+    """Irreversible SHA-256 digest correlating a checkout attempt to orders.confirmation_id."""
+    raw = str(confirmation_id).strip()
+    try:
+        normalized = str(UUID(raw))
+    except ValueError:
+        normalized = raw
+    return hashlib.sha256(f"twiggy-order-corr:{normalized}".encode()).hexdigest()
+
+
 class ApprovalAction(BaseModel):
     """Structured UI button action bound to a non-secret preview_ref UUID."""
 

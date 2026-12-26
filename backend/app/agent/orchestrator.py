@@ -18,18 +18,23 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
+import anyio
 from starlette.types import ASGIApp
 
 from app.agent.approval import ApprovalGate
 from app.agent.constraints import (
+    authorize_cart_mutation_args,
     build_llm_safe_search_view,
     classify_turn_permissions,
     enforce_effective_constraints,
     extract_constraints,
+    extract_explicit_delivery_address,
+    is_ambiguous_cancel_mention,
     is_cancel_order_intent,
     is_cart_view_intent,
     is_explicit_cart_clear_intent,
@@ -66,6 +71,8 @@ from app.agent.events import (
     DoneEvent,
     ErrorEvent,
     MessageStartEvent,
+    OrderPlacedEvent,
+    OrderPreviewEvent,
     TextDeltaEvent,
     ToolCallErrorEvent,
     ToolCallResultEvent,
@@ -95,6 +102,7 @@ from app.agent.state import (
 )
 from app.core.config import settings
 from app.schemas.cart import CartSnapshot
+from app.schemas.chat import RecommendationAction
 
 _MIN_CALL_BUDGET_SECONDS = 5.0
 _LLM_WRITE_TOOLS = frozenset({"add_to_cart", "preview_order", "cancel_order"})
@@ -112,6 +120,95 @@ _ORDER_UUID_RE = re.compile(
     r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
     re.IGNORECASE,
 )
+_ORDER_SHORT_REF_RE = re.compile(
+    r"\b([0-9a-f]{8})(?:…|\.{3})([0-9a-f]{4})\b",
+    re.IGNORECASE,
+)
+_ORDER_EXPLICIT_LIKE_REF_RE = re.compile(
+    r"\border\s+(?:id\s+|ref(?:erence)?\s+)?#?([a-f0-9][a-f0-9-]{5,})\b",
+    re.IGNORECASE,
+)
+
+
+_FRIENDLY_ORDER_STATUS: dict[str, str] = {
+    "PLACED": "placed",
+    "ACCEPTED": "accepted by the restaurant",
+    "PREPARING": "being prepared",
+    "OUT_FOR_DELIVERY": "out for delivery",
+    "DELIVERED": "delivered",
+    "CANCELLED": "cancelled",
+}
+
+_GENERIC_TITLES = frozenset(
+    {
+        "preview my order",
+        "preview order",
+        "preview the order",
+        "review my order",
+        "review order",
+        "checkout",
+        "check out",
+        "place order",
+        "place my order",
+        "confirm order",
+        "view cart",
+        "my cart",
+        "show my cart",
+        "show cart",
+        "check cart",
+        "track order",
+        "track my order",
+        "where is my order",
+        "where is my food",
+        "order status",
+        "cancel order",
+        "cancel my order",
+        "cancel it",
+        "can i still cancel it",
+        "cancel my latest order",
+        "cancel my previous order",
+        "track my latest order",
+        "track my previous order",
+    }
+)
+
+
+def _short_order_ref(raw_id: UUID | str) -> str:
+    text = str(raw_id).strip()
+    if len(text) <= 14:
+        return text
+    return f"{text[:8]}…{text[-4:]}"
+
+
+def _friendly_status_label(status_code: str | None) -> str:
+    key = str(status_code or "").strip().upper()
+    return _FRIENDLY_ORDER_STATUS.get(key, key.replace("_", " ").lower() or "in progress")
+
+
+def _is_generic_title(value: str | None) -> bool:
+    if not value or not value.strip():
+        return True
+    normalized = re.sub(r"[.!?]+$", "", value.strip().lower())
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized in _GENERIC_TITLES or normalized.startswith("[action:")
+
+
+def _upgrade_title_if_generic(
+    current_title: str | None,
+    *,
+    restaurant_name: str | None = None,
+    dish_name: str | None = None,
+    prefix: str = "Order from",
+) -> str | None:
+    if not _is_generic_title(current_title):
+        return current_title
+    rest = (restaurant_name or "").strip()
+    dish = (dish_name or "").strip()
+    if dish and rest:
+        return f"{dish} · {rest}"[:80]
+    if rest:
+        return f"{prefix} {rest}"[:80]
+    return current_title
 
 
 def _extract_explicit_order_id(text: str) -> UUID | None:
@@ -121,6 +218,326 @@ def _extract_explicit_order_id(text: str) -> UUID | None:
     with contextlib.suppress(ValueError):
         return UUID(match.group(1))
     return None
+
+
+def _parse_order_placed_at(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    with contextlib.suppress(ValueError, TypeError):
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def _format_order_choice_lines(orders: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for o in orders[:5]:
+        short_ref = _short_order_ref(o["order_id"])
+        rest = o.get("restaurant_name") or "Restaurant"
+        status_label = _friendly_status_label(o.get("status"))
+        items = (o.get("items_summary") or "").strip()
+        item_part = f" — {items}" if items else ""
+        total_raw = o.get("total")
+        total_part = f" · {_format_inr_concise(total_raw)}" if total_raw not in (None, "") else ""
+        lines.append(f"- {rest} (ref {short_ref}){item_part}{total_part} · {status_label}")
+    return "\n".join(lines)
+
+
+def _extract_short_order_ref(text: str) -> tuple[str, str] | None:
+    match = _ORDER_SHORT_REF_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(1).lower(), match.group(2).lower()
+
+
+async def _fetch_user_orders_brief(
+    store: ConversationStoreProtocol,
+    *,
+    user_id: UUID,
+    limit: int = 25,
+) -> list[dict[str, Any]] | None:
+    list_fn = getattr(store, "list_user_orders_brief", None)
+    if not callable(list_fn):
+        return None
+    fetched = await anyio.to_thread.run_sync(lambda: list_fn(user_id=user_id, limit=limit))
+    return fetched if isinstance(fetched, list) else None
+
+
+async def _fetch_active_orders_brief(
+    store: ConversationStoreProtocol,
+    *,
+    user_id: UUID,
+) -> list[dict[str, Any]] | None:
+    list_fn = getattr(store, "list_active_orders_brief", None)
+    if not callable(list_fn):
+        return None
+    fetched = await anyio.to_thread.run_sync(lambda: list_fn(user_id=user_id))
+    return fetched if isinstance(fetched, list) else None
+
+
+async def _check_owned_order(
+    store: ConversationStoreProtocol,
+    *,
+    user_id: UUID,
+    order_id: UUID,
+) -> bool | None:
+    fn = getattr(store, "has_owned_order", None)
+    if not callable(fn):
+        return None
+    return bool(await anyio.to_thread.run_sync(lambda: fn(user_id=user_id, order_id=order_id)))
+
+
+async def _find_owned_short_ref(
+    store: ConversationStoreProtocol,
+    *,
+    user_id: UUID,
+    prefix: str,
+    suffix: str,
+) -> list[dict[str, Any]] | None:
+    fn = getattr(store, "find_owned_orders_by_short_ref", None)
+    if not callable(fn):
+        return None
+    matched = await anyio.to_thread.run_sync(
+        lambda: fn(user_id=user_id, prefix=prefix, suffix=suffix)
+    )
+    return matched if isinstance(matched, list) else None
+
+
+def _resolve_order_reference(
+    *,
+    message: str,
+    active_order_id: UUID | None,
+    orders: list[dict[str, Any]] | None,
+    all_active_orders: list[dict[str, Any]] | None = None,
+    active_order_owned: bool | None = None,
+    short_ref_matches: list[dict[str, Any]] | None = None,
+    intent: str,
+) -> tuple[str, UUID | None, str | None, list[str]]:
+    """Resolve explicit, short-ref, latest, previous, current, active, or ambiguous refs safely.
+
+    Returns (outcome, order_id, clarification_or_message, candidate_ids).
+    outcome in {"resolved", "clarify", "none"}.
+    """
+    explicit = _extract_explicit_order_id(message)
+    if explicit is not None:
+        return "resolved", explicit, None, []
+
+    short_parts = _extract_short_order_ref(message)
+    if short_parts is not None:
+        if short_ref_matches is not None:
+            matches = short_ref_matches
+        elif orders:
+            prefix, suffix = short_parts
+            matches = [
+                o
+                for o in orders
+                if str(o["order_id"]).lower().startswith(prefix)
+                and str(o["order_id"]).lower().endswith(suffix)
+            ]
+        else:
+            matches = []
+        if len(matches) == 1:
+            return "resolved", UUID(str(matches[0]["order_id"])), None, []
+        if len(matches) > 1:
+            return (
+                "clarify",
+                None,
+                "Multiple orders match that shortened reference. "
+                "Please specify the full order ID.\n" + _format_order_choice_lines(matches),
+                [str(o["order_id"]) for o in matches[:5]],
+            )
+        return "none", None, "I couldn't find that order in your account.", []
+
+    # Never fall back silently to active_order_id when an explicit partial/malformed ID fails.
+    malformed_m = _ORDER_EXPLICIT_LIKE_REF_RE.search(message or "")
+    if malformed_m:
+        candidate = malformed_m.group(1)
+        explicit_prefix = bool(
+            re.search(
+                r"\border\s+(?:id|ref(?:erence)?)\s+",
+                message or "",
+                re.IGNORECASE,
+            )
+        )
+        looks_hex_ref = bool(re.fullmatch(r"[a-f0-9-]{6,}", candidate, re.IGNORECASE))
+        if (
+            explicit_prefix
+            or "#" in malformed_m.group(0)
+            or any(ch.isdigit() for ch in candidate)
+            or "-" in candidate
+            or looks_hex_ref
+        ):
+            return (
+                "none",
+                None,
+                "I couldn't find an order matching that reference in your account. "
+                "Please share the full order ID or open My orders.",
+                [],
+            )
+
+    low = (message or "").strip().lower()
+    wants_latest = bool(re.search(r"\b(?:latest|last|newest|most\s+recent)\b", low))
+    wants_previous = bool(re.search(r"\b(?:previous|earlier|older|prior)\b", low))
+    wants_current = bool(re.search(r"\bcurrent\b", low))
+
+    if orders is None:
+        if active_order_id is not None:
+            return "resolved", active_order_id, None, []
+        return (
+            "clarify",
+            None,
+            (
+                "Which order would you like me to check? "
+                "Share the order reference or open My orders to pick one."
+            ),
+            [],
+        )
+
+    if not orders:
+        return "none", None, "You don't have any orders yet.", []
+
+    owned_map: dict[str, dict[str, Any]] = {str(o["order_id"]): o for o in orders}
+    active_orders = (
+        all_active_orders
+        if all_active_orders is not None
+        else [o for o in orders if not o.get("is_terminal")]
+    )
+    parsed_times = [_parse_order_placed_at(o.get("placed_at")) for o in orders]
+    top_time = parsed_times[0]
+    tied_latest = (
+        [o for o, ts in zip(orders, parsed_times, strict=True) if ts == top_time]
+        if top_time is not None
+        else orders
+    )
+
+    if wants_latest:
+        if len(orders) >= 2 and (top_time is None or len(tied_latest) > 1):
+            verb = "cancel" if intent == "cancel" else "track"
+            return (
+                "clarify",
+                None,
+                f"Multiple orders share the exact same placement time, so I can't tell which "
+                f"one is the latest. Which order would you like to {verb}?\n"
+                + _format_order_choice_lines(tied_latest),
+                [str(o["order_id"]) for o in tied_latest[:5]],
+            )
+        return "resolved", UUID(str(orders[0]["order_id"])), None, []
+
+    if wants_previous:
+        if len(orders) < 2:
+            return (
+                "none",
+                None,
+                "You only have one order so far, so there isn't a previous order to reference.",
+                [],
+            )
+        if top_time is None or len(tied_latest) > 1:
+            verb = "cancel" if intent == "cancel" else "track"
+            return (
+                "clarify",
+                None,
+                f"Multiple orders share the exact same latest placement time, so I can't tell "
+                f"which one is the previous order. Which order would you like to {verb}?\n"
+                + _format_order_choice_lines(tied_latest),
+                [str(o["order_id"]) for o in tied_latest[:5]],
+            )
+        prev_time = parsed_times[1]
+        tied_prev = (
+            [o for o, ts in zip(orders[1:], parsed_times[1:], strict=True) if ts == prev_time]
+            if prev_time is not None
+            else orders[1:]
+        )
+        if len(orders) >= 3 and (prev_time is None or len(tied_prev) > 1):
+            return (
+                "clarify",
+                None,
+                "Multiple earlier orders share the same placement time. "
+                "Which one do you mean?\n" + _format_order_choice_lines(tied_prev),
+                [str(o["order_id"]) for o in tied_prev[:5]],
+            )
+        if active_order_id is not None and str(active_order_id) == str(orders[0]["order_id"]):
+            return "resolved", UUID(str(orders[1]["order_id"])), None, []
+        if len(orders) == 2:
+            return "resolved", UUID(str(orders[1]["order_id"])), None, []
+        older = orders[1:]
+        return (
+            "clarify",
+            None,
+            "You have multiple earlier orders. Which one do you mean?\n"
+            + _format_order_choice_lines(older),
+            [str(o["order_id"]) for o in older[:5]],
+        )
+
+    # Explicit "current order" resolves strictly among nonterminal orders.
+    if wants_current:
+        if len(active_orders) == 1:
+            return "resolved", UUID(str(active_orders[0]["order_id"])), None, []
+        if len(active_orders) > 1:
+            verb = "cancel" if intent == "cancel" else "check"
+            return (
+                "clarify",
+                None,
+                f"You have {len(active_orders)} active orders. "
+                f"Which one would you like to {verb}?\n"
+                + _format_order_choice_lines(active_orders),
+                [str(o["order_id"]) for o in active_orders[:5]],
+            )
+        if active_order_id is not None and str(active_order_id) in owned_map:
+            return "resolved", active_order_id, None, []
+        if len(orders) == 1:
+            return "resolved", UUID(str(orders[0]["order_id"])), None, []
+        return (
+            "clarify",
+            None,
+            "None of your orders are currently active. Recent orders:\n"
+            + _format_order_choice_lines(orders),
+            [str(o["order_id"]) for o in orders[:5]],
+        )
+
+    # Check whether this session's active_order_id still belongs to the authenticated user
+    # (uses full DB ownership probe when available, never truncated by the recent-25 window).
+    is_active_owned = (
+        active_order_owned
+        if active_order_owned is not None
+        else (active_order_id is not None and str(active_order_id) in owned_map)
+    )
+    if active_order_id is not None and is_active_owned:
+        return "resolved", active_order_id, None, []
+
+    if len(active_orders) == 1:
+        return "resolved", UUID(str(active_orders[0]["order_id"])), None, []
+
+    if len(active_orders) > 1:
+        verb = "cancel" if intent == "cancel" else "check"
+        return (
+            "clarify",
+            None,
+            f"You have {len(active_orders)} active orders. Which one would you like to {verb}?\n"
+            + _format_order_choice_lines(active_orders),
+            [str(o["order_id"]) for o in active_orders[:5]],
+        )
+
+    # All orders are terminal (delivered or cancelled).
+    if len(orders) == 1:
+        return "resolved", UUID(str(orders[0]["order_id"])), None, []
+
+    if intent == "cancel":
+        return (
+            "clarify",
+            None,
+            "None of your orders are currently active. Recent orders:\n"
+            + _format_order_choice_lines(orders),
+            [str(o["order_id"]) for o in orders[:5]],
+        )
+    return (
+        "clarify",
+        None,
+        "You don't have an active order right now. Which past order would you like to check?\n"
+        + _format_order_choice_lines(orders),
+        [str(o["order_id"]) for o in orders[:5]],
+    )
 
 
 _PRE_TOOL_NEGATION_RE = re.compile(
@@ -457,14 +874,27 @@ def _format_cart_summary(cart_data: dict[str, Any]) -> str:
 def _format_track_summary(track: dict[str, Any]) -> str:
     rest = track.get("restaurant") or {}
     est = track.get("estimate") or {}
-    status_str = str(track.get("status") or "UNKNOWN")
+    short_ref = _short_order_ref(str(track.get("order_id") or ""))
+    status_code = str(track.get("status") or "").upper()
+    status_label = _friendly_status_label(status_code)
     eta_rem = est.get("eta_remaining_minutes")
-    cancel_note = "Cancellable now." if track.get("can_cancel") else "Cancellation not eligible."
+    rest_name = rest.get("name") or "the restaurant"
+    if status_code == "CANCELLED":
+        return (
+            f"Your order from {rest_name} (ref {short_ref}) has been cancelled. "
+            "No real payment was charged."
+        )
+    if status_code == "DELIVERED":
+        return f"Your order from {rest_name} (ref {short_ref}) has been delivered."
+    cancel_note = (
+        "You can still cancel it." if track.get("can_cancel") else "It can no longer be cancelled."
+    )
+    eta_part = (
+        f" (est. {eta_rem} min remaining)" if isinstance(eta_rem, int) and eta_rem > 0 else ""
+    )
     return (
-        f"Order {track.get('order_id')} from {rest.get('name', 'restaurant')}: "
-        f"status is **{status_str}**"
-        + (f" (est. {eta_rem} min remaining)" if eta_rem is not None else "")
-        + f". {cancel_note}"
+        f"Your order from {rest_name} (ref {short_ref}) is currently {status_label}"
+        f"{eta_part}. {cancel_note}"
     )
 
 
@@ -535,6 +965,366 @@ class _PreToolStreamGuard:
         return [tail]
 
 
+def _safe_str_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = redact_sensitive_payload(str(value))
+    return text if isinstance(text, str) else str(text)
+
+
+def _format_inr_concise(value: Any) -> str:
+    try:
+        dec = Decimal(str(value))
+    except Exception:
+        return f"₹{value}"
+    quantized = dec.quantize(Decimal("0.01"))
+    if quantized == quantized.to_integral_value():
+        return f"₹{int(quantized):,}"
+    return f"₹{quantized:,.2f}"
+
+
+def _scrub_error_details(details: Any) -> dict[str, Any]:
+    """Keep only bounded, safe, non-secret structured error metadata for UI display."""
+    if not isinstance(details, dict):
+        return {}
+    allowed_keys = {
+        "issues",
+        "dish_ids",
+        "dish_name",
+        "restaurant_name",
+        "restaurant_id",
+        "projected_total",
+        "budget",
+        "requested_budget",
+        "budget_strict_under",
+        "over_by",
+        "estimated_eta_minutes",
+        "max_eta_minutes",
+        "attempted_quantity",
+        "unit_price",
+        "preserved_quantity",
+        "preserved_total",
+    }
+    redacted = redact_sensitive_payload(details)
+    if not isinstance(redacted, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in redacted.items():
+        if k not in allowed_keys or v is None:
+            continue
+        if isinstance(v, (bool, int, float)):
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = v[:160]
+        elif isinstance(v, list):
+            out[k] = [str(item)[:64] for item in v[:8] if item is not None]
+    return out
+
+
+def _attach_budget_language(details: dict[str, Any], constraints: dict[str, Any]) -> None:
+    """Attach authoritative requested budget wording metadata when binding cap matches."""
+    raw_cap = details.get("budget")
+    active_cap = constraints.get("budget")
+    requested = constraints.get("requested_budget")
+    if raw_cap is None or active_cap is None or requested is None:
+        return
+    try:
+        if Decimal(str(raw_cap)) != Decimal(str(active_cap)):
+            return
+    except (ArithmeticError, ValueError, TypeError):
+        return
+    details["requested_budget"] = str(requested)[:32]
+    details["budget_strict_under"] = bool(constraints.get("budget_strict_under"))
+
+
+def _project_tool_activity_entry(trace: ToolExecutionTrace) -> dict[str, Any]:
+    """Strictly allowlisted, redacted UI history entry for one tool invocation."""
+    blocked_arg_keys = {
+        "confirmation_id",
+        "extra_approval_token",
+        "token",
+        "bearer",
+        "authorization",
+        "password",
+        "secret",
+        "api_key",
+    }
+    raw_args = redact_sensitive_payload(trace.sanitized_args or {})
+    safe_args = (
+        {
+            str(k): v
+            for k, v in list(raw_args.items())[:10]
+            if str(k).lower() not in blocked_arg_keys and v is not None
+        }
+        if isinstance(raw_args, dict)
+        else {}
+    )
+    raw_summary = redact_sensitive_payload(trace.sanitized_summary or {})
+    safe_summary = (
+        {
+            str(k): v
+            for k, v in list(raw_summary.items())[:10]
+            if str(k).lower() not in blocked_arg_keys and v is not None
+        }
+        if isinstance(raw_summary, dict)
+        else {}
+    )
+    return {
+        "tool_call_id": str(trace.call_id)[:64],
+        "tool_name": str(trace.tool_name)[:64],
+        "status": "success" if trace.ok else "error",
+        "latency_ms": max(0, int(trace.latency_ms)),
+        "sanitized_args": safe_args,
+        "sanitized_summary": safe_summary,
+        "error_code": str(trace.error_code)[:64] if trace.error_code else None,
+        "error_message": str(redact_sensitive_payload(trace.error_message))[:240]
+        if trace.error_message
+        else None,
+        "truncated": bool(trace.truncated),
+    }
+
+
+def _build_search_summary_text(structured: dict[str, Any]) -> str:
+    """Compute a concise, strictly factual summary without IDs or global-subset claims."""
+    restaurants = structured.get("restaurants") or []
+    dishes: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for r in restaurants:
+        for d in r.get("matching_dishes") or []:
+            dishes.append((r, d))
+
+    rest_count = len(restaurants)
+    dish_count = len(dishes)
+    total_kitchens = int(structured.get("total") or rest_count)
+    is_bounded = bool(structured.get("has_more")) or total_kitchens > rest_count
+
+    if dish_count == 0:
+        return (
+            "I checked open kitchens in your area, and no dishes matched all of your active "
+            "preferences right now. Try adjusting your budget, spice level, or delivery window."
+        )
+
+    noun_opt = "option" if dish_count == 1 else "options"
+    noun_kit = "open kitchen" if rest_count == 1 else "open kitchens"
+    intro = (
+        f"I found {dish_count} {noun_opt} across {rest_count} {noun_kit} matching your "
+        "selected preferences"
+    )
+    if is_bounded:
+        intro += f" (showing {rest_count} of {total_kitchens} matching kitchens)"
+    intro += "."
+
+    if dish_count == 1:
+        _, only = dishes[0]
+        eta = only.get("eta_minutes")
+        price_str = _format_inr_concise(only.get("estimated_total") or only.get("price"))
+        eta_part = f", estimated in {eta} min" if isinstance(eta, int) and eta > 0 else ""
+        return f"{intro} {only.get('name')} is {price_str}{eta_part}."
+
+    valid_eta = [
+        (int(d["eta_minutes"]), Decimal(str(d.get("estimated_total") or d.get("price") or "0")), d)
+        for _, d in dishes
+        if isinstance(d.get("eta_minutes"), int) and int(d["eta_minutes"]) > 0
+    ]
+    if not valid_eta:
+        return intro
+
+    min_eta = min(item[0] for item in valid_eta)
+    fastest_ties = [item for item in valid_eta if item[0] == min_eta]
+    scope = "Among these results, the" if is_bounded else "The"
+    if len(fastest_ties) == 1:
+        _, f_price, f_dish = fastest_ties[0]
+        return (
+            f"{intro} {scope} fastest is {f_dish.get('name')} at "
+            f"{_format_inr_concise(f_price)} (~{min_eta} min)."
+        )
+    return f"{intro} {scope} fastest shown options arrive in about {min_eta} min."
+
+
+def _build_menu_summary_text(structured: dict[str, Any]) -> str:
+    """Compute a concise, ID-free summary for menu cards."""
+    restaurant = structured.get("restaurant") or {}
+    items = structured.get("items") or []
+    name = restaurant.get("name") or "this kitchen"
+    count = len(items)
+    if count == 0:
+        return f"No menu items are currently available to display for {name}."
+    noun = "dish" if count == 1 else "dishes"
+    total = int(structured.get("total") or count)
+    shown_note = (
+        f" (showing {count} of {total})" if structured.get("has_more") or total > count else ""
+    )
+    return (
+        f"Here is the menu for {name} — {count} {noun}{shown_note}. "
+        "Items that conflict with your preferences are marked clearly."
+    )
+
+
+def _project_search_structured_data(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Strictly allowlisted, redacted, bounded projection for interactive search cards."""
+    if not isinstance(raw, dict):
+        return None
+    raw_restaurants = raw.get("restaurants")
+    if not isinstance(raw_restaurants, list):
+        return None
+    restaurants: list[dict[str, Any]] = []
+    for r in raw_restaurants[:10]:
+        if not isinstance(r, dict):
+            continue
+        raw_dishes = r.get("matching_dishes")
+        dishes: list[dict[str, Any]] = []
+        if isinstance(raw_dishes, list):
+            for d in raw_dishes[:5]:
+                if not isinstance(d, dict):
+                    continue
+                allergens_raw = d.get("allergens")
+                dishes.append(
+                    {
+                        "id": _safe_str_or_none(d.get("id")) or "",
+                        "name": _safe_str_or_none(d.get("name")) or "",
+                        "price": _safe_str_or_none(d.get("price")) or "0.00",
+                        "rating": _safe_str_or_none(d.get("rating")) or "0.0",
+                        "veg_type": _safe_str_or_none(d.get("veg_type")) or "veg",
+                        "jain_friendly": bool(d.get("jain_friendly")),
+                        "spice_level": int(d.get("spice_level") or 0),
+                        "allergens": (
+                            [_safe_str_or_none(a) or "" for a in allergens_raw[:7] if a is not None]
+                            if isinstance(allergens_raw, list)
+                            else []
+                        ),
+                        "prep_minutes": int(d.get("prep_minutes") or 0),
+                        "eta_minutes": int(d.get("eta_minutes") or 0),
+                        "estimated_total": _safe_str_or_none(d.get("estimated_total")) or "0.00",
+                    }
+                )
+        restaurants.append(
+            {
+                "id": _safe_str_or_none(r.get("id")) or "",
+                "name": _safe_str_or_none(r.get("name")) or "",
+                "city": _safe_str_or_none(r.get("city")) or "",
+                "cuisine": _safe_str_or_none(r.get("cuisine")) or "",
+                "rating": _safe_str_or_none(r.get("rating")) or "0.0",
+                "is_open": bool(r.get("is_open")),
+                "eta_minutes": int(r.get("eta_minutes") or 0),
+                "delivery_fee": _safe_str_or_none(r.get("delivery_fee")) or "0.00",
+                "matching_dish_count": int(r.get("matching_dish_count") or len(dishes)),
+                "matching_dishes": dishes,
+            }
+        )
+    projected = {
+        "kind": "search_results",
+        "city": _safe_str_or_none(raw.get("city")) or "",
+        "used_city_fallback": bool(raw.get("used_city_fallback")),
+        "effective_budget": _safe_str_or_none(raw.get("effective_budget")),
+        "quantity": int(raw.get("quantity") or 1),
+        "total": int(raw.get("total") or len(restaurants)),
+        "has_more": bool(raw.get("has_more")),
+        "restaurants": restaurants,
+    }
+    projected["summary_text"] = _build_search_summary_text(projected)
+    return projected
+
+
+def _project_menu_structured_data(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Strictly allowlisted, redacted, bounded projection for interactive menu cards."""
+    if not isinstance(raw, dict):
+        return None
+    r = raw.get("restaurant")
+    raw_items = raw.get("items")
+    if not isinstance(r, dict) or not isinstance(raw_items, list):
+        return None
+    items: list[dict[str, Any]] = []
+    for item in raw_items[:25]:
+        if not isinstance(item, dict):
+            continue
+        allergens_raw = item.get("allergens")
+        blocked_raw = item.get("blocked_reasons")
+        items.append(
+            {
+                "dish_id": _safe_str_or_none(item.get("dish_id")) or "",
+                "name": _safe_str_or_none(item.get("name")) or "",
+                "price": _safe_str_or_none(item.get("price")) or "0.00",
+                "rating": _safe_str_or_none(item.get("rating")) or "0.0",
+                "veg_type": _safe_str_or_none(item.get("veg_type")) or "veg",
+                "jain_friendly": bool(item.get("jain_friendly")),
+                "spice_level": int(item.get("spice_level") or 0),
+                "allergens": (
+                    [_safe_str_or_none(a) or "" for a in allergens_raw[:7] if a is not None]
+                    if isinstance(allergens_raw, list)
+                    else []
+                ),
+                "prep_minutes": int(item.get("prep_minutes") or 0),
+                "eta_minutes": (
+                    int(item["eta_minutes"]) if item.get("eta_minutes") is not None else None
+                ),
+                "compatible_with_profile": bool(item.get("compatible_with_profile", True)),
+                "blocked_reasons": (
+                    [_safe_str_or_none(b) or "" for b in blocked_raw[:8] if b is not None]
+                    if isinstance(blocked_raw, list)
+                    else []
+                ),
+            }
+        )
+    rest_blocked = r.get("blocked_reasons")
+    projected = {
+        "kind": "menu_results",
+        "restaurant": {
+            "id": _safe_str_or_none(r.get("id")) or "",
+            "name": _safe_str_or_none(r.get("name")) or "",
+            "city": _safe_str_or_none(r.get("city")) or "",
+            "cuisine": _safe_str_or_none(r.get("cuisine")) or "",
+            "rating": _safe_str_or_none(r.get("rating")) or "0.0",
+            "is_open": bool(r.get("is_open")),
+            "open_hours": _safe_str_or_none(r.get("open_hours")) or "",
+            "eta_minutes": int(r["eta_minutes"]) if r.get("eta_minutes") is not None else None,
+            "blocked_reasons": (
+                [_safe_str_or_none(b) or "" for b in rest_blocked[:8] if b is not None]
+                if isinstance(rest_blocked, list)
+                else []
+            ),
+        },
+        "items": items,
+        "total": int(raw.get("total") or len(items)),
+        "limit": int(raw.get("limit") or 25),
+        "offset": int(raw.get("offset") or 0),
+        "has_more": bool(raw.get("has_more")),
+        "effective_budget": _safe_str_or_none(raw.get("effective_budget")),
+        "uses_city_fallback": bool(raw.get("uses_city_fallback")),
+    }
+    projected["summary_text"] = _build_menu_summary_text(projected)
+    return projected
+
+
+def _card_items(card: RecommendationAction, rows: list[dict], constraints: dict) -> list[dict]:
+    """Resolve only the requested menu scope using authoritative MCP rows."""
+    deadline = constraints.get("max_eta_minutes")
+    matches = []
+    for item in rows:
+        if deadline is not None and (
+            item.get("eta_minutes") is None or item["eta_minutes"] > int(deadline)
+        ):
+            continue
+        same = item["dish_id"] == card.dish_id
+        if card.operation in {"details", "add_one"} and not same:
+            continue
+        if card.operation == "alternatives" and same:
+            continue
+        if card.operation in {"alternatives", "add_one"}:
+            if item["blocked_reasons"] or not item["compatible_with_profile"]:
+                continue
+            if (
+                not int(constraints.get("min_spice_level") or 0)
+                <= item["spice_level"]
+                <= int(
+                    constraints["max_spice_level"]
+                    if constraints.get("max_spice_level") is not None
+                    else 5
+                )
+            ):
+                continue
+        matches.append(item)
+    return matches
+
+
 class GenieOrchestrator:
     """Async turn runner suitable for direct consumption by Phase 5C POST /api/chat/stream."""
 
@@ -601,10 +1391,13 @@ class GenieOrchestrator:
         user_id: UUID,
         bearer_token: str,
         user_message: str = "",
+        user_display_text: str | None = None,
+        recommendation_action: RecommendationAction | None = None,
         conversation_id: UUID | None = None,
         approval_action: ApprovalAction | None = None,
         profile_budget: Decimal | None = None,
         on_before_mutation: Callable[[], Awaitable[None]] | None = None,
+        on_before_place_order: Callable[[UUID, UUID, str], Awaitable[None]] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         turn_started = time.perf_counter()
         loop = asyncio.get_running_loop()
@@ -649,19 +1442,23 @@ class GenieOrchestrator:
             )
             return
 
-        # Phase 1 (short DB transaction): load/create session & acquire turn lease.
-        snapshot = self._store.load_or_create_session(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            max_history=settings.agent_max_history_messages,
-            ttl_hours=settings.agent_session_ttl_hours,
+        # Phase 1 (short DB transaction): load/create session & acquire turn lease off event loop.
+        snapshot = await anyio.to_thread.run_sync(
+            lambda: self._store.load_or_create_session(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                max_history=settings.agent_max_history_messages,
+                ttl_hours=settings.agent_session_ttl_hours,
+            )
         )
-        expected_version = self._store.acquire_turn_lease(
-            user_id=user_id,
-            conversation_id=snapshot.id,
-            turn_id=turn_id,
-            lease_seconds=self._turn_deadline_s + 15.0,
-            expected_version=snapshot.version,
+        expected_version = await anyio.to_thread.run_sync(
+            lambda: self._store.acquire_turn_lease(
+                user_id=user_id,
+                conversation_id=snapshot.id,
+                turn_id=turn_id,
+                lease_seconds=self._turn_deadline_s + 15.0,
+                expected_version=snapshot.version,
+            )
         )
 
         # Mutable working state committed in one short transaction at turn end.
@@ -675,15 +1472,45 @@ class GenieOrchestrator:
         pending_approval = snapshot.pending_approval
         new_messages: list[tuple[MessageRole, str, dict[str, Any] | None]] = []
         audit_entries: list[ToolAuditEntry] = []
+        ui_tool_activity: list[dict[str, Any]] = []
+        ui_recommendations: list[dict[str, Any]] = []
+        ui_order_preview: dict[str, Any] | None = None
+        ui_errors_by_tool: dict[str, dict[str, Any]] = {}
         model_latency_ms = 0
         tool_latency_ms = 0
         tool_calls_ok = 0
         tool_calls_fail = 0
         wrote_mutation = False
         persisted = False
+        recorded_trace_ids: set[str] = set()
+        active_mcp_clients: list[McpToolClient] = []
 
+        async def verify_lease_and_deadline(*, before_mutation: bool = False) -> None:
+            if not has_budget_for_call():
+                raise ProviderTimeoutError(
+                    "Turn time budget exhausted before continuing; please check your state."
+                )
+            verify_fn = getattr(self._store, "verify_turn_lease_active", None)
+            if before_mutation and callable(verify_fn):
+                ok = await anyio.to_thread.run_sync(
+                    lambda: verify_fn(
+                        user_id=user_id,
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                    )
+                )
+                if not ok:
+                    raise AgentError(
+                        status_code=409,
+                        code="TURN_CONFLICT",
+                        message="Turn lease expired or was superseded before dispatch.",
+                        retryable=False,
+                    )
+
+        cleaned_display = (user_display_text or "").strip() or None
         if cleaned_message:
-            new_messages.append(("user", cleaned_message, None))
+            user_meta = {"display_text": cleaned_display[:500]} if cleaned_display else None
+            new_messages.append(("user", cleaned_message, user_meta))
         elif approval_action is not None:
             new_messages.append(
                 (
@@ -695,6 +1522,9 @@ class GenieOrchestrator:
 
         def record_trace(trace: ToolExecutionTrace) -> None:
             nonlocal tool_latency_ms, tool_calls_ok, tool_calls_fail
+            if trace.call_id in recorded_trace_ids:
+                return
+            recorded_trace_ids.add(trace.call_id)
             tool_latency_ms += max(0, trace.latency_ms)
             if trace.ok:
                 tool_calls_ok += 1
@@ -708,32 +1538,49 @@ class GenieOrchestrator:
                     turn_id=turn_id,
                 )
             )
+            if len(ui_tool_activity) < 10:
+                ui_tool_activity.append(_project_tool_activity_entry(trace))
 
-        def save_turn(
+        def flush_unrecorded_traces() -> None:
+            for client in active_mcp_clients:
+                for tr in client.traces:
+                    record_trace(tr)
+
+        async def save_turn(
             assistant_text: str,
             structured: dict[str, Any] | None = None,
         ) -> None:
             nonlocal persisted
-            if assistant_text:
-                new_messages.append(("assistant", assistant_text, structured))
-            self._store.save_and_release_turn(
-                TurnSavePayload(
-                    user_id=user_id,
-                    conversation_id=snapshot.id,
-                    turn_id=turn_id,
-                    expected_version=expected_version,
-                    state=state,
-                    title=title,
-                    active_order_id=active_order_id,
-                    last_cart_version=last_cart_version,
-                    constraints=constraints,
-                    display_context=display_context,
-                    pending_clarification=pending_clarification,
-                    pending_approval=pending_approval,
-                    new_messages=new_messages,
-                    audit_entries=audit_entries,
-                )
+            flush_unrecorded_traces()
+            merged_structured: dict[str, Any] = dict(structured) if structured else {}
+            if ui_tool_activity:
+                merged_structured.setdefault("tool_activity", list(ui_tool_activity[:10]))
+            if ui_recommendations:
+                merged_structured.setdefault("recommendations", list(ui_recommendations[:4]))
+            if ui_errors_by_tool:
+                unresolved_list = list(ui_errors_by_tool.values())
+                merged_structured.setdefault("error_meta", unresolved_list[-1])
+                merged_structured.setdefault("unresolved_errors", unresolved_list)
+            payload_to_save = merged_structured or None
+            if assistant_text or payload_to_save is not None:
+                new_messages.append(("assistant", assistant_text, payload_to_save))
+            turn_payload = TurnSavePayload(
+                user_id=user_id,
+                conversation_id=snapshot.id,
+                turn_id=turn_id,
+                expected_version=expected_version,
+                state=state,
+                title=title,
+                active_order_id=active_order_id,
+                last_cart_version=last_cart_version,
+                constraints=constraints,
+                display_context=display_context,
+                pending_clarification=pending_clarification,
+                pending_approval=pending_approval,
+                new_messages=new_messages,
+                audit_entries=audit_entries,
             )
+            await anyio.to_thread.run_sync(lambda: self._store.save_and_release_turn(turn_payload))
             persisted = True
 
         # Open cleanup guard BEFORE yielding the first event so iterator close releases lease.
@@ -756,6 +1603,22 @@ class GenieOrchestrator:
                 bearer_token,
                 timeout_seconds=call_timeout(self._mcp_timeout_s),
             ) as mcp:
+                active_mcp_clients.append(mcp)
+
+                async def _gated_before_mutation() -> None:
+                    await verify_lease_and_deadline(before_mutation=True)
+                    if on_before_mutation is not None:
+                        await on_before_mutation()
+
+                async def _gated_before_place_order(
+                    conv_id: UUID, preview_ref: UUID, confirmation_digest: str
+                ) -> None:
+                    await verify_lease_and_deadline(before_mutation=True)
+                    if on_before_place_order is not None:
+                        await on_before_place_order(conv_id, preview_ref, confirmation_digest)
+                    elif on_before_mutation is not None:
+                        await on_before_mutation()
+
                 # Step A: Deterministic ApprovalGate runs strictly before any LLM call.
                 gate = await self._approval_gate.evaluate_and_execute(
                     snapshot=snapshot,
@@ -764,7 +1627,10 @@ class GenieOrchestrator:
                     approval_action=approval_action,
                     mcp=mcp,
                     seq_fn=next_seq,
-                    on_before_mutation=on_before_mutation,
+                    on_before_mutation=_gated_before_mutation,
+                    on_before_place_order=(
+                        _gated_before_place_order if on_before_place_order is not None else None
+                    ),
                 )
                 for trace in gate.traces or []:
                     record_trace(trace)
@@ -773,9 +1639,25 @@ class GenieOrchestrator:
                     pending_approval = gate.pending_approval
                     active_order_id = gate.active_order_id
                     last_cart_version = gate.last_cart_version
+                    placed_struct: dict[str, Any] | None = None
                     for ev in gate.events or []:
+                        if isinstance(ev, OrderPlacedEvent):
+                            title = _upgrade_title_if_generic(
+                                title,
+                                restaurant_name=ev.restaurant_name,
+                                prefix="Order from",
+                            )
+                            placed_struct = {
+                                "placed_order": {
+                                    "order_id": str(ev.order_id),
+                                    "status": ev.status,
+                                    "restaurant_name": ev.restaurant_name,
+                                    "total": f"{ev.total:.2f}",
+                                    "estimated_eta_minutes": ev.estimated_eta_minutes,
+                                }
+                            }
                         yield ev
-                    save_turn(gate.assistant_text)
+                    await save_turn(gate.assistant_text, structured=placed_struct)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -788,13 +1670,163 @@ class GenieOrchestrator:
 
                 # Non-approval text invalidated any pending preview -> persist before fallible work.
                 if pending_approval is not None and gate.pending_approval is None:
-                    self._store.clear_pending_approval_on_edit(
-                        user_id=user_id,
-                        conversation_id=snapshot.id,
-                        turn_id=turn_id,
+                    await anyio.to_thread.run_sync(
+                        lambda: self._store.clear_pending_approval_on_edit(
+                            user_id=user_id,
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                        )
                     )
                     pending_approval = None
                     state = "CART_ACTIVE" if last_cart_version else "IDLE"
+
+                # Card turns never enter the free-form intent parser or model loop.
+                if recommendation_action is not None:
+                    card = recommendation_action
+
+                    def envelope():
+                        return dict(conversation_id=snapshot.id, turn_id=turn_id, seq=next_seq())
+
+                    menu_args = enforce_effective_constraints(
+                        {"restaurant_id": card.restaurant_id, "limit": 25},
+                        constraints,
+                        is_menu=True,
+                    )
+                    cid = "card_" + uuid4().hex
+                    yield ToolCallStartEvent(
+                        **envelope(),
+                        tool_call_id=cid,
+                        tool_name="get_menu",
+                        sanitized_args={"restaurant_id": card.restaurant_id},
+                    )
+                    result = await mcp.call_tool("get_menu", menu_args, tool_call_id=cid)
+                    record_trace(mcp.traces[-1])
+                    menu = result.server_data or result.data or {}
+                    msg = "I couldn't verify this selection. Please refresh the menu."
+                    state = "IDLE"
+                    if not result.ok:
+                        yield ToolCallErrorEvent(
+                            **envelope(),
+                            tool_call_id=cid,
+                            tool_name="get_menu",
+                            latency_ms=result.latency_ms,
+                            error_code=result.error_code or "TOOL_ERROR",
+                            message=msg,
+                        )
+                    else:
+                        rows = list(menu["items"])
+                        if (
+                            card.operation in {"details", "add_one"}
+                            and menu.get("has_more")
+                            and not any(i["dish_id"] == card.dish_id for i in rows)
+                        ):
+                            offset = int(menu.get("offset") or 0) + len(rows)
+                            for _ in range(3):
+                                page_args = enforce_effective_constraints(
+                                    {
+                                        "restaurant_id": card.restaurant_id,
+                                        "limit": 25,
+                                        "offset": offset,
+                                    },
+                                    constraints,
+                                    is_menu=True,
+                                )
+                                page_res = await mcp.call_tool("get_menu", page_args)
+                                record_trace(mcp.traces[-1])
+                                if not page_res.ok:
+                                    break
+                                page_menu = page_res.server_data or page_res.data or {}
+                                page_items = page_menu.get("items") or []
+                                rows.extend(page_items)
+                                if (
+                                    any(i["dish_id"] == card.dish_id for i in page_items)
+                                    or not page_menu.get("has_more")
+                                    or not page_items
+                                ):
+                                    break
+                                offset += len(page_items)
+                        valid = menu["restaurant"]["id"] == card.restaurant_id and (
+                            card.operation == "menu"
+                            or any(i["dish_id"] == card.dish_id for i in rows)
+                        )
+                        eligible = _card_items(card, rows, constraints) if valid else []
+                        projection = None
+                        if valid and card.operation != "add_one":
+                            projection = _project_menu_structured_data(
+                                dict(menu, items=eligible, total=len(eligible))
+                            )
+                            if projection:
+                                ui_recommendations.append(projection)
+                                if len(ui_recommendations) > 4:
+                                    del ui_recommendations[:-4]
+                                msg = projection["summary_text"]
+                        elif valid and card.operation == "add_one" and not eligible:
+                            state = "CART_ACTIVE" if last_cart_version else "IDLE"
+                            msg = (
+                                "This dish isn't eligible under your current restrictions "
+                                "or availability."
+                            )
+                        yield ToolCallResultEvent(
+                            **envelope(),
+                            tool_call_id=cid,
+                            tool_name="get_menu",
+                            latency_ms=result.latency_ms,
+                            structured_data=projection,
+                        )
+                        if card.operation == "add_one" and eligible:
+                            args = enforce_effective_constraints(
+                                dict(
+                                    mode="increment",
+                                    dish_id=card.dish_id,
+                                    restaurant_id=card.restaurant_id,
+                                    quantity=1,
+                                ),
+                                constraints,
+                            )
+                            await _gated_before_mutation()
+                            cid = "card_" + uuid4().hex
+                            yield ToolCallStartEvent(
+                                **envelope(),
+                                tool_call_id=cid,
+                                tool_name="add_to_cart",
+                                sanitized_args=args,
+                            )
+                            wrote_mutation = True
+                            added = await mcp.call_tool("add_to_cart", args, tool_call_id=cid)
+                            record_trace(mcp.traces[-1])
+                            if added.ok:
+                                cart = CartSnapshot.model_validate(
+                                    (added.server_data or added.data)["cart"]
+                                )
+                                last_cart_version = cart.version
+                                state = "CART_ACTIVE"
+                                msg = "Added one portion to your cart."
+                                yield ToolCallResultEvent(
+                                    **envelope(),
+                                    tool_call_id=cid,
+                                    tool_name="add_to_cart",
+                                    latency_ms=added.latency_ms,
+                                )
+                                yield CartUpdatedEvent(**envelope(), cart=cart)
+                            else:
+                                msg = added.error_message or "I couldn't add this item."
+                                yield ToolCallErrorEvent(
+                                    **envelope(),
+                                    tool_call_id=cid,
+                                    tool_name="add_to_cart",
+                                    latency_ms=added.latency_ms,
+                                    error_code=added.error_code or "TOOL_ERROR",
+                                    message=msg,
+                                )
+                    yield TextDeltaEvent(**envelope(), text=msg)
+                    await save_turn(msg)
+                    yield DoneEvent(
+                        **envelope(),
+                        state=state,
+                        total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                        tool_calls_count=tool_calls_ok + tool_calls_fail,
+                    )
+                    return
 
                 # Step B: Deterministic conversation reset (never silently clear non-empty cart!).
                 if is_reset_intent(cleaned_message):
@@ -817,8 +1849,7 @@ class GenieOrchestrator:
                     else:
                         if not cart_empty and is_explicit_cart_clear_intent(cleaned_message):
                             wrote_mutation = True
-                            if on_before_mutation is not None:
-                                await on_before_mutation()
+                            await _gated_before_mutation()
                             clr = await mcp.call_tool("add_to_cart", {"mode": "clear"})
                             record_trace(mcp.traces[-1])
                             clr_full = clr.server_data if clr.server_data is not None else clr.data
@@ -839,7 +1870,7 @@ class GenieOrchestrator:
                         seq=next_seq(),
                         text=msg,
                     )
-                    save_turn(msg)
+                    await save_turn(msg)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -853,6 +1884,36 @@ class GenieOrchestrator:
                 # Step C: Merge extracted NL constraints & detect hard conflicts immediately.
                 delta = extract_constraints(cleaned_message)
                 constraints = merge_constraints(constraints, delta, profile_budget=profile_budget)
+                if delta.diet_clarification:
+                    clar = PendingClarification(
+                        question=delta.diet_clarification,
+                        reason="other",
+                    )
+                    pending_clarification = clar.model_dump(mode="json")
+                    state = "AWAITING_CLARIFICATION"
+                    yield ClarificationRequiredEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        clarification=clar,
+                    )
+                    yield TextDeltaEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        text=delta.diet_clarification,
+                    )
+                    await save_turn(delta.diet_clarification)
+                    yield DoneEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        state=state,
+                        total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                        tool_calls_count=tool_calls_ok + tool_calls_fail,
+                    )
+                    return
+
                 if delta.conflicts:
                     question = f"{delta.conflicts[0]} Would you like to adjust that constraint?"
                     clar = PendingClarification(question=question, reason="no_match")
@@ -870,7 +1931,7 @@ class GenieOrchestrator:
                         seq=next_seq(),
                         text=question,
                     )
-                    save_turn(question)
+                    await save_turn(question)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -880,6 +1941,266 @@ class GenieOrchestrator:
                         tool_calls_count=tool_calls_ok + tool_calls_fail,
                     )
                     return
+
+                # Step C2: Ambiguous / reported / conditional cancel mentions NEVER mutate.
+                if is_ambiguous_cancel_mention(cleaned_message):
+                    question = (
+                        "I haven't cancelled any order. If you want to cancel an order, please "
+                        "confirm clearly which order to cancel (for example, 'Cancel my latest "
+                        "order'), or let me know if you'd like to keep it."
+                    )
+                    clar = PendingClarification(question=question, reason="other")
+                    pending_clarification = clar.model_dump(mode="json")
+                    state = "AWAITING_CLARIFICATION"
+                    yield ClarificationRequiredEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        clarification=clar,
+                    )
+                    yield TextDeltaEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        text=question,
+                    )
+                    await save_turn(question)
+                    yield DoneEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        state=state,
+                        total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                        tool_calls_count=tool_calls_ok + tool_calls_fail,
+                    )
+                    return
+
+                # Step C3: Dynamic "less spicy" bound from authoritative dish spice_level (H-07).
+                if delta.less_spicy_relative:
+                    cart_res_ls = await mcp.call_tool("view_cart", {})
+                    record_trace(mcp.traces[-1])
+                    cart_full_ls = (
+                        cart_res_ls.server_data
+                        if cart_res_ls.server_data is not None
+                        else cart_res_ls.data
+                    )
+                    cart_items_ls = (
+                        (cart_full_ls or {}).get("items") or [] if cart_res_ls.ok else []
+                    )
+                    prev_opts_ls = list((display_context or {}).get("options") or [])
+                    ref_dish_ls: dict[str, Any] | None = None
+                    explicit_ls_m = re.search(r"\b(d\d{4})\b", cleaned_message, re.IGNORECASE)
+                    if explicit_ls_m:
+                        wanted_ls = explicit_ls_m.group(1).upper()
+                        for cand_ls in (*cart_items_ls, *prev_opts_ls):
+                            cand_did = str(
+                                cand_ls.get("dish_id") or cand_ls.get("id") or ""
+                            ).upper()
+                            if cand_did == wanted_ls:
+                                ref_dish_ls = cand_ls
+                                break
+                    else:
+                        if prev_opts_ls:
+                            resolved_ls, cands_ls = resolve_option_reference(
+                                cleaned_message, prev_opts_ls
+                            )
+                            if resolved_ls is not None:
+                                ref_dish_ls = resolved_ls
+                            elif len(cands_ls) > 1:
+                                ref_dish_ls = None
+                        if ref_dish_ls is None and len(cart_items_ls) > 1:
+                            low_ls = cleaned_message.lower()
+                            name_hits = [
+                                item
+                                for item in cart_items_ls
+                                if (item.get("name") or item.get("dish_name"))
+                                and str(item.get("name") or item.get("dish_name")).lower() in low_ls
+                            ]
+                            if len(name_hits) == 1:
+                                ref_dish_ls = name_hits[0]
+                        if ref_dish_ls is None and len(cart_items_ls) == 1:
+                            ref_dish_ls = cart_items_ls[0]
+                        elif ref_dish_ls is None and len(prev_opts_ls) == 1:
+                            ref_dish_ls = prev_opts_ls[0]
+                    if ref_dish_ls is None or ref_dish_ls.get("spice_level") is None:
+                        cands = [
+                            str(i.get("dish_id"))
+                            for i in (cart_items_ls or prev_opts_ls)[:5]
+                            if i.get("dish_id")
+                        ]
+                        q_ls = (
+                            "Which dish would you like a less spicy alternative for? "
+                            "Please specify the dish name or ID."
+                        )
+                        clar_ls = PendingClarification(
+                            question=q_ls,
+                            reason="missing_selection" if not cands else "ambiguous_dish_name",
+                            candidate_ids=cands,
+                        )
+                        pending_clarification = clar_ls.model_dump(mode="json")
+                        state = "AWAITING_CLARIFICATION"
+                        yield ClarificationRequiredEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            clarification=clar_ls,
+                        )
+                        yield TextDeltaEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            text=q_ls,
+                        )
+                        await save_turn(q_ls)
+                        yield DoneEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            state=state,
+                            total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                            tool_calls_count=tool_calls_ok + tool_calls_fail,
+                        )
+                        return
+                    orig_spice = int(ref_dish_ls["spice_level"])
+                    orig_name = str(
+                        ref_dish_ls.get("name") or ref_dish_ls.get("dish_name") or "that dish"
+                    )
+                    if orig_spice <= 0:
+                        msg_ls = (
+                            f"{orig_name} already has spice level 0/5, which is the mildest "
+                            "available — there isn't a strictly less spicy option. Your cart "
+                            "was kept unchanged."
+                        )
+                        state = "CART_ACTIVE" if cart_items_ls else state
+                        yield TextDeltaEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            text=msg_ls,
+                        )
+                        await save_turn(msg_ls)
+                        yield DoneEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            state=state,
+                            total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                            tool_calls_count=tool_calls_ok + tool_calls_fail,
+                        )
+                        return
+                    strict_max_spice = orig_spice - 1
+                    constraints.pop("min_spice_level", None)
+                    constraints["max_spice_level"] = strict_max_spice
+                    explicit_replace_ls = bool(
+                        re.search(
+                            r"\b(?:replace|swap|switch|change)\b",
+                            cleaned_message,
+                            re.IGNORECASE,
+                        )
+                    )
+                    if not explicit_replace_ls:
+                        search_args_ls: dict[str, Any] = {
+                            "open_only": True,
+                            "max_spice_level": strict_max_spice,
+                        }
+                        if constraints.get("city"):
+                            search_args_ls["city"] = constraints["city"]
+                        if constraints.get("diet"):
+                            search_args_ls["diet"] = constraints["diet"]
+                        if constraints.get("exclude_allergens"):
+                            search_args_ls["exclude_allergens"] = list(
+                                constraints["exclude_allergens"]
+                            )
+                        if constraints.get("budget") is not None:
+                            search_args_ls["budget"] = str(constraints["budget"])
+                        if constraints.get("max_eta_minutes") is not None:
+                            search_args_ls["max_eta_minutes"] = int(constraints["max_eta_minutes"])
+                        search_args_ls = enforce_effective_constraints(
+                            search_args_ls, constraints, is_search=True
+                        )
+                        sr_ls = await mcp.call_tool("search_restaurants", search_args_ls)
+                        record_trace(mcp.traces[-1])
+                        ls_raw = sr_ls.server_data if sr_ls.server_data is not None else sr_ls.data
+                        ls_struct = _project_search_structured_data(ls_raw) if sr_ls.ok else None
+                        ls_opts = (
+                            build_llm_safe_search_view(ls_raw)["options"]
+                            if (sr_ls.ok and ls_raw)
+                            else []
+                        )
+                        ls_opts = [
+                            o
+                            for o in ls_opts
+                            if o.get("spice_level") is not None
+                            and int(o["spice_level"]) < orig_spice
+                        ]
+                        if not ls_opts:
+                            msg_ls = (
+                                f"No open dish strictly less spicy than {orig_name} "
+                                f"(spice {orig_spice}/5, needing <= {strict_max_spice}/5) matched "
+                                "all of your active constraints. Your cart was kept unchanged."
+                            )
+                            state = "CART_ACTIVE" if cart_items_ls else state
+                            yield TextDeltaEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                text=msg_ls,
+                            )
+                            await save_turn(msg_ls)
+                            yield DoneEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                state=state,
+                                total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                                tool_calls_count=tool_calls_ok + tool_calls_fail,
+                            )
+                            return
+                        display_context = {
+                            "options": ls_opts,
+                            "city": (ls_raw or {}).get("city"),
+                            "effective_budget": (ls_raw or {}).get("effective_budget"),
+                        }
+                        if ls_struct is not None:
+                            ui_recommendations.append(ls_struct)
+                            if len(ui_recommendations) > 4:
+                                del ui_recommendations[:-4]
+                            yield ToolCallResultEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                tool_call_id=mcp.traces[-1].call_id,
+                                tool_name="search_restaurants",
+                                latency_ms=sr_ls.latency_ms,
+                                sanitized_summary=mcp.traces[-1].sanitized_summary,
+                                truncated=sr_ls.truncated,
+                                structured_data=ls_struct,
+                            )
+                        msg_ls = (
+                            "I kept your cart unchanged and found options strictly less spicy "
+                            f"than {orig_name} (spice {orig_spice}/5, showing spice "
+                            f"<= {strict_max_spice}/5)."
+                        )
+                        state = "AWAITING_SELECTION"
+                        yield TextDeltaEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            text=msg_ls,
+                        )
+                        await save_turn(
+                            msg_ls,
+                            {"options_count": len(ls_opts), "conversational_summary": msg_ls},
+                        )
+                        yield DoneEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            state=state,
+                            total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                            tool_calls_count=tool_calls_ok + tool_calls_fail,
+                        )
+                        return
 
                 # Step D: Quota-saving deterministic fast paths (no unnecessary LLM calls!).
                 if is_cart_view_intent(cleaned_message):
@@ -934,7 +2255,7 @@ class GenieOrchestrator:
                         seq=next_seq(),
                         text=msg,
                     )
-                    save_turn(msg)
+                    await save_turn(msg)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -946,11 +2267,62 @@ class GenieOrchestrator:
                     return
 
                 if is_track_intent(cleaned_message):
-                    target_order_id = _extract_explicit_order_id(cleaned_message) or active_order_id
-                    if target_order_id is None:
+                    explicit_oid = _extract_explicit_order_id(cleaned_message)
+                    short_ref = _extract_short_order_ref(cleaned_message)
+                    orders_brief = (
+                        None
+                        if explicit_oid is not None
+                        else await _fetch_user_orders_brief(self._store, user_id=user_id, limit=25)
+                    )
+                    all_active_brief = (
+                        None
+                        if explicit_oid is not None
+                        else await _fetch_active_orders_brief(self._store, user_id=user_id)
+                    )
+                    short_matches = (
+                        await _find_owned_short_ref(
+                            self._store,
+                            user_id=user_id,
+                            prefix=short_ref[0],
+                            suffix=short_ref[1],
+                        )
+                        if (explicit_oid is None and short_ref is not None)
+                        else None
+                    )
+                    active_owned = (
+                        await _check_owned_order(
+                            self._store, user_id=user_id, order_id=active_order_id
+                        )
+                        if (explicit_oid is None and active_order_id is not None)
+                        else None
+                    )
+                    ref_outcome, target_order_id, ref_msg, ref_cands = _resolve_order_reference(
+                        message=cleaned_message,
+                        active_order_id=active_order_id,
+                        orders=orders_brief,
+                        all_active_orders=all_active_brief,
+                        active_order_owned=active_owned,
+                        short_ref_matches=short_matches,
+                        intent="track",
+                    )
+                    if ref_outcome == "none":
+                        msg = ref_msg or "You don't have any orders yet."
+                        yield TextDeltaEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            text=msg,
+                        )
+                        await save_turn(msg)
+                    elif ref_outcome == "clarify" or target_order_id is None:
                         clar = PendingClarification(
-                            question="Which order ID would you like me to track?",
+                            question=ref_msg
+                            or (
+                                "Which order would you like me to check? "
+                                "Share the order reference or open My orders to pick one."
+                            ),
                             reason="missing_selection",
+                            candidate_ids=ref_cands,
                         )
                         pending_clarification = clar.model_dump(mode="json")
                         state = "AWAITING_CLARIFICATION"
@@ -966,7 +2338,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=clar.question,
                         )
-                        save_turn(clar.question)
+                        await save_turn(clar.question)
                     else:
                         cid = f"det_{uuid4().hex[:10]}"
                         yield ToolCallStartEvent(
@@ -984,8 +2356,27 @@ class GenieOrchestrator:
                         )
                         trace = mcp.traces[-1]
                         record_trace(trace)
+                        tracked_struct: dict[str, Any] | None = None
                         if res.ok and res.data:
                             state = "TRACKING"
+                            resolved_oid = str(res.data.get("order_id") or target_order_id)
+                            with contextlib.suppress(ValueError):
+                                active_order_id = UUID(resolved_oid)
+                            rest_info = res.data.get("restaurant") or {}
+                            rest_name = str(rest_info.get("name") or "Restaurant")
+                            title = _upgrade_title_if_generic(
+                                title,
+                                restaurant_name=rest_name,
+                                prefix="Order from",
+                            )
+                            tracked_struct = {
+                                "tracked_order": {
+                                    "order_id": resolved_oid,
+                                    "status": str(res.data.get("status") or "PLACED"),
+                                    "restaurant_name": rest_name,
+                                    "can_cancel": bool(res.data.get("can_cancel", False)),
+                                }
+                            }
                             yield ToolCallResultEvent(
                                 conversation_id=snapshot.id,
                                 turn_id=turn_id,
@@ -996,8 +2387,28 @@ class GenieOrchestrator:
                                 sanitized_summary=trace.sanitized_summary,
                             )
                             msg = _format_track_summary(res.data)
+                            if re.search(
+                                r"\bcan\s+i\s+(?:still\s+)?cancel\b",
+                                cleaned_message,
+                                re.I,
+                            ):
+                                st_label = _friendly_status_label(res.data.get("status"))
+                                short_ref = _short_order_ref(resolved_oid)
+                                msg = (
+                                    f"Yes, you can still cancel your order from {rest_name} "
+                                    f"(ref {short_ref}) while it is {st_label}."
+                                    if res.data.get("can_cancel")
+                                    else (
+                                        f"No, your order from {rest_name} (ref {short_ref}) is "
+                                        f"currently {st_label} and can no longer be cancelled."
+                                    )
+                                )
                         else:
-                            msg = res.error_message or "Could not track that order."
+                            msg = (
+                                "I couldn't find that order in your account."
+                                if res.error_code == "ORDER_NOT_FOUND"
+                                else (res.error_message or "Could not track that order.")
+                            )
                             yield ToolCallErrorEvent(
                                 conversation_id=snapshot.id,
                                 turn_id=turn_id,
@@ -1014,7 +2425,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=msg,
                         )
-                        save_turn(msg)
+                        await save_turn(msg, structured=tracked_struct)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -1026,11 +2437,76 @@ class GenieOrchestrator:
                     return
 
                 if is_cancel_order_intent(cleaned_message):
-                    target_order_id = _extract_explicit_order_id(cleaned_message) or active_order_id
-                    if target_order_id is None:
+                    explicit_oid = _extract_explicit_order_id(cleaned_message)
+                    short_ref = _extract_short_order_ref(cleaned_message)
+                    orders_brief = (
+                        None
+                        if explicit_oid is not None
+                        else await _fetch_user_orders_brief(self._store, user_id=user_id, limit=25)
+                    )
+                    all_active_brief = (
+                        None
+                        if explicit_oid is not None
+                        else await _fetch_active_orders_brief(self._store, user_id=user_id)
+                    )
+                    short_matches = (
+                        await _find_owned_short_ref(
+                            self._store,
+                            user_id=user_id,
+                            prefix=short_ref[0],
+                            suffix=short_ref[1],
+                        )
+                        if (explicit_oid is None and short_ref is not None)
+                        else None
+                    )
+                    active_owned = (
+                        await _check_owned_order(
+                            self._store, user_id=user_id, order_id=active_order_id
+                        )
+                        if (explicit_oid is None and active_order_id is not None)
+                        else None
+                    )
+                    ref_outcome, target_order_id, ref_msg, ref_cands = _resolve_order_reference(
+                        message=cleaned_message,
+                        active_order_id=active_order_id,
+                        orders=orders_brief,
+                        all_active_orders=all_active_brief,
+                        active_order_owned=active_owned,
+                        short_ref_matches=short_matches,
+                        intent="cancel",
+                    )
+                    if explicit_oid and (
+                        await _check_owned_order(
+                            self._store, user_id=user_id, order_id=explicit_oid
+                        )
+                        is False
+                    ):
+                        ref_outcome = "none"
+                        ref_msg = "I couldn't find that order in your account."
+                        yield ToolCallErrorEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            tool_name="cancel_order",
+                            tool_call_id="guard_" + uuid4().hex,
+                            latency_ms=0,
+                            error_code="ORDER_NOT_FOUND",
+                            message=ref_msg,
+                        )
+                    if ref_outcome == "none":
+                        msg = ref_msg or "You don't have any orders yet."
+                        yield TextDeltaEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            text=msg,
+                        )
+                        await save_turn(msg)
+                    elif ref_outcome == "clarify" or target_order_id is None:
                         clar = PendingClarification(
-                            question="Which order ID would you like to cancel?",
+                            question=ref_msg or "Which order would you like to cancel?",
                             reason="missing_selection",
+                            candidate_ids=ref_cands,
                         )
                         pending_clarification = clar.model_dump(mode="json")
                         state = "AWAITING_CLARIFICATION"
@@ -1046,7 +2522,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=clar.question,
                         )
-                        save_turn(clar.question)
+                        await save_turn(clar.question)
                     else:
                         cid = f"det_{uuid4().hex[:10]}"
                         yield ToolCallStartEvent(
@@ -1058,8 +2534,7 @@ class GenieOrchestrator:
                             sanitized_args={"order_id": str(target_order_id)},
                         )
                         wrote_mutation = True
-                        if on_before_mutation is not None:
-                            await on_before_mutation()
+                        await _gated_before_mutation()
                         res = await mcp.call_tool(
                             "cancel_order",
                             {"order_id": str(target_order_id), "reason": "Requested by user"},
@@ -1067,12 +2542,39 @@ class GenieOrchestrator:
                         )
                         trace = mcp.traces[-1]
                         record_trace(trace)
+                        cancel_struct: dict[str, Any] | None = None
+                        short_ref = _short_order_ref(target_order_id)
                         if res.ok and res.data:
+                            ui_errors_by_tool.pop("cancel_order", None)
+                            active_order_id = target_order_id
                             state = "IDLE"
+                            rest_label = None
+                            with contextlib.suppress(Exception):
+                                briefs = await _fetch_user_orders_brief(
+                                    self._store, user_id=user_id, limit=25
+                                )
+                                for brief in briefs or []:
+                                    if str(brief.get("order_id")) == str(target_order_id):
+                                        rest_label = str(brief.get("restaurant_name") or "")
+                                        break
+                            title = _upgrade_title_if_generic(
+                                title,
+                                restaurant_name=rest_label,
+                                prefix="Order from",
+                            )
+                            where_part = f" from {rest_label}" if rest_label else ""
+                            refund_note = str(res.data.get("refund_note") or "").strip()
                             msg = (
-                                f"Order {target_order_id} has been cancelled. "
-                                f"{res.data.get('refund_note') or ''}"
+                                f"Your order{where_part} (ref {short_ref}) has been cancelled. "
+                                f"{refund_note}"
                             ).strip()
+                            cancel_struct = {
+                                "cancelled_order": {
+                                    "order_id": str(target_order_id),
+                                    "status": "CANCELLED",
+                                    "restaurant_name": rest_label or "Restaurant",
+                                }
+                            }
                             yield ToolCallResultEvent(
                                 conversation_id=snapshot.id,
                                 turn_id=turn_id,
@@ -1083,10 +2585,36 @@ class GenieOrchestrator:
                                 sanitized_summary=trace.sanitized_summary,
                             )
                         else:
-                            msg = (
-                                f"Unable to cancel order {target_order_id} "
-                                f"({res.error_code}): {res.error_message}"
-                            )
+                            err_code = res.error_code or "CANCELLATION_NOT_ELIGIBLE"
+                            err_msg = res.error_message or "Could not cancel this order."
+                            safe_cancel_details = _scrub_error_details(res.error_details)
+                            ui_errors_by_tool["cancel_order"] = {
+                                "code": err_code,
+                                "message": err_msg,
+                                "tool_name": "cancel_order",
+                                "details": safe_cancel_details,
+                            }
+                            # Only persist active_order_id when backend verified ownership.
+                            if err_code in {"ALREADY_CANCELLED", "CANCELLATION_NOT_ELIGIBLE"}:
+                                active_order_id = target_order_id
+                            if err_code == "ALREADY_CANCELLED":
+                                msg = (
+                                    f"Order (ref {short_ref}) was already cancelled. "
+                                    "No real payment was charged."
+                                )
+                            elif err_code == "ORDER_NOT_FOUND":
+                                msg = "I couldn't find that order in your account."
+                            elif err_code == "CANCELLATION_NOT_ELIGIBLE":
+                                cur_status = _friendly_status_label(
+                                    str((res.error_details or {}).get("status") or "")
+                                )
+                                msg = f"That order (ref {short_ref}) can no longer be cancelled" + (
+                                    f" because it is already {cur_status}."
+                                    if cur_status and cur_status != "in progress"
+                                    else " because preparation has already begun."
+                                )
+                            else:
+                                msg = f"Unable to cancel that order (ref {short_ref}). {err_msg}"
                             yield ToolCallErrorEvent(
                                 conversation_id=snapshot.id,
                                 turn_id=turn_id,
@@ -1094,8 +2622,9 @@ class GenieOrchestrator:
                                 tool_call_id=cid,
                                 tool_name="cancel_order",
                                 latency_ms=res.latency_ms,
-                                error_code=res.error_code or "CANCELLATION_NOT_ELIGIBLE",
+                                error_code=err_code,
                                 message=msg,
+                                details=safe_cancel_details or None,
                             )
                         yield TextDeltaEvent(
                             conversation_id=snapshot.id,
@@ -1103,7 +2632,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=msg,
                         )
-                        save_turn(msg)
+                        await save_turn(msg, structured=cancel_struct)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -1166,7 +2695,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=question,
                         )
-                        save_turn(question)
+                        await save_turn(question)
                     else:
                         cid = f"det_{uuid4().hex[:10]}"
                         mut_args: dict[str, Any] = {
@@ -1191,13 +2720,13 @@ class GenieOrchestrator:
                             sanitized_args=mut_args,
                         )
                         wrote_mutation = True
-                        if on_before_mutation is not None:
-                            await on_before_mutation()
+                        await _gated_before_mutation()
                         res = await mcp.call_tool("add_to_cart", mut_args, tool_call_id=cid)
                         trace = mcp.traces[-1]
                         record_trace(trace)
                         full_payload = res.server_data if res.server_data is not None else res.data
                         if res.ok and full_payload and full_payload.get("cart"):
+                            ui_errors_by_tool.pop("add_to_cart", None)
                             snap = CartSnapshot.model_validate(full_payload["cart"])
                             last_cart_version = snap.version
                             pending_approval = None
@@ -1224,6 +2753,44 @@ class GenieOrchestrator:
                         else:
                             err_code = res.error_code or "CART_UPDATE_FAILED"
                             err_msg = res.error_message or "Could not update quantity."
+                            safe_qty_details = _scrub_error_details(res.error_details)
+                            safe_qty_details["attempted_quantity"] = make_qty
+                            if (
+                                len(cart_items) == 1
+                                and str(cart_items[0].get("dish_id")) == target_dish_id
+                            ):
+                                cur_item = cart_items[0]
+                                if cur_item.get("name"):
+                                    safe_qty_details.setdefault(
+                                        "dish_name", _safe_str_or_none(cur_item.get("name"))
+                                    )
+                                if cur_item.get("unit_price") is not None:
+                                    safe_qty_details.setdefault(
+                                        "unit_price",
+                                        _safe_str_or_none(cur_item.get("unit_price")),
+                                    )
+                                if cur_item.get("quantity") is not None:
+                                    safe_qty_details.setdefault(
+                                        "preserved_quantity", int(cur_item.get("quantity") or 0)
+                                    )
+                                if (cart_full or {}).get("total") is not None:
+                                    safe_qty_details.setdefault(
+                                        "preserved_total",
+                                        _safe_str_or_none((cart_full or {}).get("total")),
+                                    )
+                                if (cart_full or {}).get("restaurant_name"):
+                                    safe_qty_details.setdefault(
+                                        "restaurant_name",
+                                        _safe_str_or_none((cart_full or {}).get("restaurant_name")),
+                                    )
+                            if err_code == "BUDGET_EXCEEDED":
+                                _attach_budget_language(safe_qty_details, constraints)
+                            ui_errors_by_tool["add_to_cart"] = {
+                                "code": err_code,
+                                "message": err_msg,
+                                "tool_name": "add_to_cart",
+                                "details": safe_qty_details,
+                            }
                             msg = f"Couldn't set quantity to {make_qty} ({err_code}): {err_msg}"
                             yield ToolCallErrorEvent(
                                 conversation_id=snapshot.id,
@@ -1234,6 +2801,7 @@ class GenieOrchestrator:
                                 latency_ms=res.latency_ms,
                                 error_code=err_code,
                                 message=msg,
+                                details=safe_qty_details or None,
                             )
                         yield TextDeltaEvent(
                             conversation_id=snapshot.id,
@@ -1241,7 +2809,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=msg,
                         )
-                        save_turn(msg)
+                        await save_turn(msg)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -1260,19 +2828,29 @@ class GenieOrchestrator:
                     full_cart = (
                         cart_res.server_data if cart_res.server_data is not None else cart_res.data
                     )
-                    cart_items = (full_cart or {}).get("items") or [] if cart_res.ok else []
+                    cart_items = (
+                        sorted(
+                            (full_cart or {}).get("items") or [],
+                            key=lambda i: str(i.get("dish_id") or ""),
+                        )
+                        if cart_res.ok
+                        else []
+                    )
                     target_item: dict[str, Any] | None = None
                     rm_kind, rm_val = parse_remove_target(cleaned_message)
-                    if rm_kind == "dish_id" and rm_val is not None:
+                    if rm_kind == "dish_id" and isinstance(rm_val, str):
                         matches = [
                             i for i in cart_items if str(i.get("dish_id") or "").upper() == rm_val
                         ]
                         if len(matches) == 1:
                             target_item = matches[0]
+                    elif rm_kind == "ordinal" and isinstance(rm_val, int):
+                        if 0 <= rm_val < len(cart_items):
+                            target_item = cart_items[rm_val]
                     elif rm_kind == "pronoun":
                         if len(cart_items) == 1:
                             target_item = cart_items[0]
-                    elif rm_val is not None:
+                    elif isinstance(rm_val, str):
                         req_tokens = [tok for tok in rm_val.split() if len(tok) >= 2]
                         matches = [
                             i
@@ -1310,7 +2888,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=question,
                         )
-                        save_turn(question)
+                        await save_turn(question)
                     else:
                         did = str(target_item["dish_id"])
                         cur_qty = int(target_item["quantity"])
@@ -1332,13 +2910,13 @@ class GenieOrchestrator:
                             sanitized_args=mut_args,
                         )
                         wrote_mutation = True
-                        if on_before_mutation is not None:
-                            await on_before_mutation()
+                        await _gated_before_mutation()
                         res = await mcp.call_tool("add_to_cart", mut_args, tool_call_id=cid)
                         trace = mcp.traces[-1]
                         record_trace(trace)
                         full_payload = res.server_data if res.server_data is not None else res.data
                         if res.ok and full_payload and full_payload.get("cart"):
+                            ui_errors_by_tool.pop("add_to_cart", None)
                             snap = CartSnapshot.model_validate(full_payload["cart"])
                             last_cart_version = snap.version
                             pending_approval = None
@@ -1377,7 +2955,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=msg,
                         )
-                        save_turn(msg)
+                        await save_turn(msg)
                     yield DoneEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -1400,11 +2978,13 @@ class GenieOrchestrator:
                 search_only = perms.is_search_only
                 preview_only = perms.is_preview_request
                 resolved_dish_id: str | None = None
+                resolved_restaurant_id: str | None = None
                 pending_clar_op = (
                     (snapshot.pending_clarification or {}).get("pending_operation")
                     if snapshot.state == "AWAITING_CLARIFICATION"
                     else None
                 )
+                validated_pending_op: dict[str, Any] | None = None
                 clar_answer_did_m = re.fullmatch(r"\s*(d\d{4})\s*\.?\s*", cleaned_message, re.I)
                 if (
                     isinstance(pending_clar_op, dict)
@@ -1418,6 +2998,11 @@ class GenieOrchestrator:
                     }
                     if picked in allowed_cands:
                         resolved_dish_id = picked
+                        validated_pending_op = {
+                            "mode": str(pending_clar_op.get("mode") or "set"),
+                            "dish_id": picked,
+                            "quantity": pending_clar_op.get("quantity"),
+                        }
                         perms = type(perms)(
                             allow_cart_mutation=True,
                             allow_constraint_change=perms.allow_constraint_change,
@@ -1428,6 +3013,7 @@ class GenieOrchestrator:
                         )
                         search_only = False
                 seen_calls: set[str] = set()
+                applied_lines: set[str] = set()
                 assistant_chunks: list[str] = []
                 last_options: list[dict[str, Any]] | None = None
                 last_cart_data: dict[str, Any] | None = None
@@ -1443,6 +3029,9 @@ class GenieOrchestrator:
                     resolved, candidates = resolve_option_reference(cleaned_message, prev_opts)
                     if resolved is not None:
                         resolved_dish_id = str(resolved["dish_id"]).upper()
+                        resolved_restaurant_id = (
+                            str(resolved.get("restaurant_id") or "").upper() or None
+                        )
                         messages[-1] = ProviderMessage(
                             role="user",
                             text=messages[-1].text
@@ -1481,7 +3070,7 @@ class GenieOrchestrator:
                             seq=next_seq(),
                             text=question,
                         )
-                        save_turn(question)
+                        await save_turn(question)
                         yield DoneEvent(
                             conversation_id=snapshot.id,
                             turn_id=turn_id,
@@ -1512,7 +3101,9 @@ class GenieOrchestrator:
                         step_done = None
                         pre_guard = _PreToolStreamGuard()
                         if self._quota is not None:
-                            self._quota.acquire_request_slot(user_id=user_id)
+                            await anyio.to_thread.run_sync(
+                                lambda: self._quota.acquire_request_slot(user_id=user_id)
+                            )
                         llm_t0 = time.perf_counter()
                         try:
                             async for ev in self._provider.stream_chat(
@@ -1754,63 +3345,190 @@ class GenieOrchestrator:
                             continue
 
                         args = dict(call.arguments or {})
-                        if (
-                            call.name == "add_to_cart"
-                            and args.get("mode") == "clear"
-                            and not is_explicit_cart_clear_intent(cleaned_message)
-                        ):
-                            err_msg = (
-                                "Clearing your cart requires an explicit affirmative request to "
-                                "clear the cart."
-                            )
-                            yield ToolCallErrorEvent(
-                                conversation_id=snapshot.id,
-                                turn_id=turn_id,
-                                seq=next_seq(),
-                                tool_call_id=call.call_id,
-                                tool_name=call.name,
-                                latency_ms=0,
-                                error_code="CLEAR_NOT_AUTHORIZED",
-                                message=err_msg,
-                            )
-                            tool_results.append(
-                                ProviderToolResult(
-                                    call_id=call.call_id,
-                                    name=call.name,
-                                    response={"ok": False, "error": err_msg},
-                                    is_error=True,
+                        if call.name == "preview_order" and "delivery_address" in args:
+                            proposed_addr = str(args.get("delivery_address") or "").strip()
+                            explicit_addr = extract_explicit_delivery_address(cleaned_message)
+                            if proposed_addr and (
+                                explicit_addr is None
+                                or " ".join(proposed_addr.lower().split())
+                                != " ".join(explicit_addr.lower().split())
+                            ):
+                                # B-03: Block unsolicited model-proposed address overrides.
+                                err_msg = (
+                                    "Cannot override your delivery address without an explicit "
+                                    "address instruction in your message."
                                 )
-                            )
-                            continue
-                        if (
-                            call.name == "add_to_cart"
-                            and resolved_dish_id is not None
-                            and args.get("mode", "increment") not in {"clear", "set_constraints"}
-                            and str(args.get("dish_id") or "").upper() != resolved_dish_id
-                        ):
-                            err_msg = (
-                                f"Your selection resolved to {resolved_dish_id}; refusing model "
-                                f"substitution to {args.get('dish_id')}."
-                            )
-                            yield ToolCallErrorEvent(
-                                conversation_id=snapshot.id,
-                                turn_id=turn_id,
-                                seq=next_seq(),
-                                tool_call_id=call.call_id,
-                                tool_name=call.name,
-                                latency_ms=0,
-                                error_code="REFERENCE_MISMATCH",
-                                message=err_msg,
-                            )
-                            tool_results.append(
-                                ProviderToolResult(
-                                    call_id=call.call_id,
-                                    name=call.name,
-                                    response={"ok": False, "error": err_msg},
-                                    is_error=True,
+                                yield ToolCallErrorEvent(
+                                    conversation_id=snapshot.id,
+                                    turn_id=turn_id,
+                                    seq=next_seq(),
+                                    tool_call_id=call.call_id,
+                                    tool_name=call.name,
+                                    latency_ms=0,
+                                    error_code="ADDRESS_OVERRIDE_NOT_AUTHORIZED",
+                                    message=err_msg,
                                 )
+                                tool_results.append(
+                                    ProviderToolResult(
+                                        call_id=call.call_id,
+                                        name=call.name,
+                                        response={"ok": False, "error": err_msg},
+                                        is_error=True,
+                                    )
+                                )
+                                continue
+                            if not proposed_addr:
+                                args.pop("delivery_address", None)
+                        if call.name == "add_to_cart":
+                            replacing = args.get("mode") == "replace"
+                            if replacing:
+                                current = await mcp.call_tool("view_cart", {})
+                                record_trace(mcp.traces[-1])
+                                last_cart_data = (
+                                    (current.server_data or current.data) if current.ok else None
+                                )
+                            cart_rest_id = (
+                                str(last_cart_data.get("restaurant_id") or "").upper()
+                                if last_cart_data
+                                else None
+                            ) or None
+                            cart_dish_ids = (
+                                {
+                                    str(i.get("dish_id") or "").upper()
+                                    for i in (last_cart_data.get("items") or [])
+                                    if i.get("dish_id")
+                                }
+                                if last_cart_data
+                                else None
                             )
-                            continue
+                            auth_ok, auth_err = authorize_cart_mutation_args(
+                                user_text=cleaned_message,
+                                args=args,
+                                allow_constraint_change=perms.allow_constraint_change,
+                                resolved_dish_id=resolved_dish_id,
+                                resolved_restaurant_id=resolved_restaurant_id,
+                                cart_restaurant_id=cart_rest_id,
+                                cart_dish_ids=cart_dish_ids,
+                                less_spicy_relative=delta.less_spicy_relative,
+                                pending_operation=validated_pending_op,
+                            )
+                            denied_code = None
+                            arg_did_norm = str(args.get("dish_id") or "").upper()
+                            rep_did_norm = str(args.get("replace_dish_id") or "").upper()
+                            if arg_did_norm and arg_did_norm in applied_lines:
+                                auth_ok, auth_err = False, "This change was already applied."
+                            if auth_ok and replacing:
+                                old = next(
+                                    (
+                                        i
+                                        for i in (last_cart_data or {}).get("items", [])
+                                        if str(i.get("dish_id") or "").upper() == rep_did_norm
+                                    ),
+                                    None,
+                                )
+                                if not old or not cart_rest_id:
+                                    auth_ok, auth_err = False, "Which cart item should I replace?"
+                                else:
+                                    rows: list[dict[str, Any]] = []
+                                    menu_ok = False
+                                    for page_idx in range(4):
+                                        menu = await mcp.call_tool(
+                                            "get_menu",
+                                            {
+                                                "restaurant_id": cart_rest_id,
+                                                "limit": 25,
+                                                "offset": page_idx * 25,
+                                            },
+                                        )
+                                        record_trace(mcp.traces[-1])
+                                        if not menu.ok:
+                                            break
+                                        menu_ok = True
+                                        page_data = menu.server_data or menu.data or {}
+                                        page_items = page_data.get("items") or []
+                                        rows.extend(page_items)
+                                        if (
+                                            any(
+                                                str(i.get("dish_id") or "").upper() == arg_did_norm
+                                                for i in page_items
+                                            )
+                                            or not page_data.get("has_more")
+                                            or not page_items
+                                        ):
+                                            break
+                                    new = (
+                                        next(
+                                            (
+                                                i
+                                                for i in rows
+                                                if str(i.get("dish_id") or "").upper()
+                                                == arg_did_norm
+                                            ),
+                                            None,
+                                        )
+                                        if menu_ok
+                                        else None
+                                    )
+                                    qty = args.get("quantity", old["quantity"])
+                                    cap = (last_cart_data or {}).get("effective_budget")
+                                    if not new or type(qty) is not int or qty < 1:
+                                        auth_ok, auth_err = (
+                                            False,
+                                            "I couldn't verify this replacement.",
+                                        )
+                                    elif delta.less_spicy_relative and (
+                                        old.get("spice_level") is None
+                                        or new.get("spice_level") is None
+                                        or int(new["spice_level"]) >= int(old["spice_level"])
+                                    ):
+                                        auth_ok, auth_err = (
+                                            False,
+                                            "The proposed dish is not less spicy. "
+                                            "Your cart is unchanged.",
+                                        )
+                                    elif cap is not None and Decimal(
+                                        str(new["price"])
+                                    ) * qty > Decimal(str(cap)):
+                                        auth_ok = False
+                                        denied_code = "BUDGET_EXCEEDED"
+                                        auth_err = "The proposed replacement exceeds your budget."
+                                    elif qty != old["quantity"]:
+                                        auth_ok, auth_err = (
+                                            False,
+                                            "Please set the new quantity separately.",
+                                        )
+                            if not auth_ok:
+                                err_code = denied_code or (
+                                    "CLEAR_NOT_AUTHORIZED"
+                                    if args.get("mode") == "clear"
+                                    else (
+                                        "REFERENCE_MISMATCH"
+                                        if resolved_dish_id is not None
+                                        and str(args.get("dish_id") or "").upper()
+                                        != resolved_dish_id
+                                        else "CART_MUTATION_NOT_AUTHORIZED"
+                                    )
+                                )
+                                err_msg = auth_err or "Cart mutation was not authorized."
+                                yield ToolCallErrorEvent(
+                                    conversation_id=snapshot.id,
+                                    turn_id=turn_id,
+                                    seq=next_seq(),
+                                    tool_call_id="guard_" + call.call_id,
+                                    tool_name=call.name,
+                                    latency_ms=0,
+                                    error_code=err_code,
+                                    message=err_msg,
+                                )
+                                tool_results.append(
+                                    ProviderToolResult(
+                                        call_id=call.call_id,
+                                        name=call.name,
+                                        response={"ok": False, "error": err_msg},
+                                        is_error=True,
+                                    )
+                                )
+                                continue
 
                         if call.name in {
                             "search_restaurants",
@@ -1830,6 +3548,7 @@ class GenieOrchestrator:
                                     args,
                                     constraints,
                                     is_search=(call.name == "search_restaurants"),
+                                    is_menu=(call.name == "get_menu"),
                                     allow_constraint_change=perms.allow_constraint_change,
                                     user_budget=user_budget_override,
                                 )
@@ -1891,14 +3610,54 @@ class GenieOrchestrator:
 
                         if call.name in NON_IDEMPOTENT_MCP_TOOLS:
                             wrote_mutation = True
-                            if on_before_mutation is not None:
-                                await on_before_mutation()
+                            await _gated_before_mutation()
 
                         res = await mcp.call_tool(call.name, args, tool_call_id=call.call_id)
                         trace = mcp.traces[-1]
                         record_trace(trace)
 
                         if not res.ok:
+                            safe_tool_details = _scrub_error_details(res.error_details)
+                            if res.error_code == "BUDGET_EXCEEDED":
+                                _attach_budget_language(safe_tool_details, constraints)
+                            if (
+                                call.name == "add_to_cart"
+                                and res.error_code == "BUDGET_EXCEEDED"
+                                and last_cart_data
+                            ):
+                                attempted_raw = args.get("quantity")
+                                if isinstance(attempted_raw, int):
+                                    safe_tool_details.setdefault(
+                                        "attempted_quantity", attempted_raw
+                                    )
+                                cur_items = list(last_cart_data.get("items") or [])
+                                if len(cur_items) == 1:
+                                    cur_item = cur_items[0]
+                                    if cur_item.get("name"):
+                                        safe_tool_details.setdefault(
+                                            "dish_name", _safe_str_or_none(cur_item.get("name"))
+                                        )
+                                    if cur_item.get("unit_price") is not None:
+                                        safe_tool_details.setdefault(
+                                            "unit_price",
+                                            _safe_str_or_none(cur_item.get("unit_price")),
+                                        )
+                                    if cur_item.get("quantity") is not None:
+                                        safe_tool_details.setdefault(
+                                            "preserved_quantity",
+                                            int(cur_item.get("quantity") or 0),
+                                        )
+                                    if last_cart_data.get("total") is not None:
+                                        safe_tool_details.setdefault(
+                                            "preserved_total",
+                                            _safe_str_or_none(last_cart_data.get("total")),
+                                        )
+                            ui_errors_by_tool[call.name] = {
+                                "code": res.error_code or "TOOL_ERROR",
+                                "message": res.error_message or "Tool execution failed.",
+                                "tool_name": call.name,
+                                "details": safe_tool_details,
+                            }
                             yield ToolCallErrorEvent(
                                 conversation_id=snapshot.id,
                                 turn_id=turn_id,
@@ -1908,6 +3667,7 @@ class GenieOrchestrator:
                                 latency_ms=res.latency_ms,
                                 error_code=res.error_code or "TOOL_ERROR",
                                 message=res.error_message or "Tool execution failed.",
+                                details=safe_tool_details or None,
                             )
                             tool_results.append(
                                 ProviderToolResult(
@@ -1924,6 +3684,69 @@ class GenieOrchestrator:
                             )
                             continue
 
+                        # Clear any earlier error for this exact tool once a later call succeeds.
+                        ui_errors_by_tool.pop(call.name, None)
+                        raw_for_ui = res.server_data if res.server_data is not None else res.data
+                        llm_data_for_tool = res.data
+                        # H-04: Filter get_menu items by active max_eta_minutes before display/LLM.
+                        active_max_eta = constraints.get("max_eta_minutes")
+                        menu_eta_filtered_note: str | None = None
+                        if (
+                            call.name == "get_menu"
+                            and active_max_eta is not None
+                            and isinstance(raw_for_ui, dict)
+                            and isinstance(raw_for_ui.get("items"), list)
+                        ):
+                            try:
+                                max_eta_int = int(active_max_eta)
+                            except (TypeError, ValueError):
+                                max_eta_int = None
+                            if max_eta_int is not None:
+                                orig_items = list(raw_for_ui["items"])
+                                kept_items = [
+                                    item
+                                    for item in orig_items
+                                    if item.get("eta_minutes") is not None
+                                    and int(item["eta_minutes"]) <= max_eta_int
+                                ]
+                                dropped_count = len(orig_items) - len(kept_items)
+                                raw_for_ui = {
+                                    **raw_for_ui,
+                                    "items": kept_items,
+                                    "total": len(kept_items),
+                                }
+                                if isinstance(llm_data_for_tool, dict):
+                                    llm_data_for_tool = {
+                                        **llm_data_for_tool,
+                                        "items": kept_items,
+                                        "total": len(kept_items),
+                                    }
+                                if dropped_count > 0:
+                                    menu_eta_filtered_note = (
+                                        f"Filtered out {dropped_count} menu item(s) exceeding "
+                                        f"your {max_eta_int}-minute delivery deadline."
+                                    )
+                        structured_data: dict[str, Any] | None = None
+                        if call.name == "search_restaurants":
+                            structured_data = _project_search_structured_data(raw_for_ui)
+                            if (
+                                structured_data is not None
+                                and isinstance(raw_for_ui, dict)
+                                and raw_for_ui.get("note")
+                                and "Browsing " in str(raw_for_ui.get("note"))
+                            ):
+                                structured_data["summary_text"] = str(raw_for_ui["note"])
+                        elif call.name == "get_menu":
+                            structured_data = _project_menu_structured_data(raw_for_ui)
+                            if structured_data is not None and menu_eta_filtered_note:
+                                base_sum = str(structured_data.get("summary_text") or "").strip()
+                                structured_data["summary_text"] = (
+                                    f"{base_sum} {menu_eta_filtered_note}".strip()
+                                )
+                        if structured_data is not None:
+                            ui_recommendations.append(structured_data)
+                            if len(ui_recommendations) > 4:
+                                del ui_recommendations[:-4]
                         yield ToolCallResultEvent(
                             conversation_id=snapshot.id,
                             turn_id=turn_id,
@@ -1933,6 +3756,7 @@ class GenieOrchestrator:
                             latency_ms=res.latency_ms,
                             sanitized_summary=trace.sanitized_summary,
                             truncated=res.truncated,
+                            structured_data=structured_data,
                         )
 
                         # Handle tool-specific state updates & secret isolation.
@@ -1945,6 +3769,23 @@ class GenieOrchestrator:
                                 "city": view["city"],
                                 "effective_budget": view["effective_budget"],
                             }
+                            if last_options:
+                                distinct_rests = {
+                                    str(o.get("restaurant_name") or "").strip()
+                                    for o in last_options
+                                    if o.get("restaurant_name")
+                                }
+                                if len(distinct_rests) == 1:
+                                    title = _upgrade_title_if_generic(
+                                        title,
+                                        restaurant_name=next(iter(distinct_rests)),
+                                        dish_name=(
+                                            str(last_options[0].get("dish_name") or "")
+                                            if len(last_options) == 1
+                                            else None
+                                        ),
+                                        prefix="Options at",
+                                    )
                             state = (
                                 "AWAITING_SELECTION" if last_options else "AWAITING_CLARIFICATION"
                             )
@@ -1961,11 +3802,20 @@ class GenieOrchestrator:
                                 )
                             )
                         elif call.name == "add_to_cart" and res.data and res.data.get("cart"):
+                            applied_lines.add(str(args.get("dish_id") or "").upper())
                             seen_factual_tool = True
                             full_add = res.server_data if res.server_data is not None else res.data
                             snap = CartSnapshot.model_validate(full_add["cart"])
                             last_cart_data = full_add["cart"]
                             last_cart_version = snap.version
+                            if snap.restaurant_name:
+                                first_dish = snap.items[0].name if len(snap.items) == 1 else None
+                                title = _upgrade_title_if_generic(
+                                    title,
+                                    restaurant_name=snap.restaurant_name,
+                                    dish_name=first_dish,
+                                    prefix="Order from",
+                                )
                             if full_add.get("changed"):
                                 pending_approval = None
                             state = "IDLE" if snap.is_empty else "CART_ACTIVE"
@@ -2021,15 +3871,56 @@ class GenieOrchestrator:
                             )
                             pending_approval = sealed
                             last_cart_version = sealed.cart_version
+                            preview_items = list(res.server_data.get("items") or [])
+                            preview_dish = (
+                                str(preview_items[0].get("dish_name") or "")
+                                if len(preview_items) == 1
+                                else None
+                            )
+                            title = _upgrade_title_if_generic(
+                                title,
+                                restaurant_name=ui_ref.restaurant_name,
+                                dish_name=preview_dish,
+                                prefix="Order from",
+                            )
                             state = "AWAITING_CONFIRMATION"
+                            raw_preview_ui = redact_sensitive_payload(
+                                {
+                                    k: v
+                                    for k, v in res.server_data.items()
+                                    if k not in {"confirmation_id", "extra_approval_token"}
+                                }
+                            )
+                            eff_diet = _safe_str_or_none(constraints.get("diet"))
+                            excl_raw = constraints.get("exclude_allergens")
+                            excl_list = (
+                                [str(a) for a in excl_raw if a]
+                                if isinstance(excl_raw, list) and excl_raw
+                                else None
+                            )
                             preview_events, preview_text = ApprovalGate.build_preview_events(
                                 conversation_id=snapshot.id,
                                 turn_id=turn_id,
                                 seq_fn=next_seq,
                                 ui_ref=ui_ref,
-                                safe_preview=res.data or {},
+                                safe_preview=raw_preview_ui
+                                if isinstance(raw_preview_ui, dict)
+                                else {},
+                                effective_diet=eff_diet,
+                                excluded_allergens=excl_list,
                             )
                             for pev in preview_events:
+                                if isinstance(pev, OrderPreviewEvent):
+                                    ui_order_preview = pev.model_dump(
+                                        mode="json",
+                                        exclude={
+                                            "conversation_id",
+                                            "turn_id",
+                                            "seq",
+                                            "timestamp",
+                                            "type",
+                                        },
+                                    )
                                 yield pev
                             yield TextDeltaEvent(
                                 conversation_id=snapshot.id,
@@ -2043,10 +3934,19 @@ class GenieOrchestrator:
                             break
                         else:
                             full_other = (
-                                res.server_data if res.server_data is not None else res.data
+                                raw_for_ui
+                                if call.name == "get_menu"
+                                else (res.server_data if res.server_data is not None else res.data)
                             )
                             if call.name == "get_menu" and full_other:
                                 seen_factual_tool = True
+                                rest_menu = full_other.get("restaurant") or {}
+                                if isinstance(rest_menu, dict) and rest_menu.get("name"):
+                                    title = _upgrade_title_if_generic(
+                                        title,
+                                        restaurant_name=str(rest_menu["name"]),
+                                        prefix="Menu ·",
+                                    )
                                 menu_rows = list(full_other.get("items") or [])
                                 if menu_rows:
                                     last_menu_items = menu_rows
@@ -2066,7 +3966,13 @@ class GenieOrchestrator:
                                     response={
                                         "ok": True,
                                         "untrusted_result": wrap_untrusted_catalog_data(
-                                            res.data or {}, label=f"mcp_{call.name}"
+                                            (
+                                                llm_data_for_tool
+                                                if call.name == "get_menu"
+                                                else res.data
+                                            )
+                                            or {},
+                                            label=f"mcp_{call.name}",
                                         ),
                                     },
                                 )
@@ -2084,9 +3990,22 @@ class GenieOrchestrator:
                     )
 
                 final_text = "".join(assistant_chunks).strip()
+                conversational_summary: str | None = final_text or None
                 # Append deterministic factual lines when search ran (guarantees exact IDs,
                 # restaurant_rating vs dish_rating, and duplicate dish names — Issues B & C).
                 if last_options is not None and not pending_approval:
+                    rec_summary = next(
+                        (
+                            str(r["summary_text"])
+                            for r in reversed(ui_recommendations)
+                            if r.get("kind") == "search_results" and r.get("summary_text")
+                        ),
+                        None,
+                    )
+                    if not conversational_summary or re.search(
+                        r"\[(?:D\d{4}|R\d{3})\]|\b(?:D\d{4}|R\d{3})\b", conversational_summary
+                    ):
+                        conversational_summary = rec_summary
                     factual_block = render_options_deterministically(last_options)
                     if not final_text:
                         yield TextDeltaEvent(
@@ -2117,6 +4036,7 @@ class GenieOrchestrator:
                     and not pending_approval
                 ):
                     final_text = _format_cart_summary(last_cart_data)
+                    conversational_summary = final_text
                     yield TextDeltaEvent(
                         conversation_id=snapshot.id,
                         turn_id=turn_id,
@@ -2124,10 +4044,14 @@ class GenieOrchestrator:
                         text=final_text,
                     )
 
-                save_turn(
-                    final_text,
-                    {"options_count": len(last_options)} if last_options is not None else None,
-                )
+                final_structured: dict[str, Any] = {}
+                if last_options is not None:
+                    final_structured["options_count"] = len(last_options)
+                if conversational_summary:
+                    final_structured["conversational_summary"] = conversational_summary[:600]
+                if ui_order_preview is not None:
+                    final_structured["order_preview"] = ui_order_preview
+                await save_turn(final_text, final_structured or None)
                 yield DoneEvent(
                     conversation_id=snapshot.id,
                     turn_id=turn_id,
@@ -2138,6 +4062,7 @@ class GenieOrchestrator:
                 )
 
         except (AgentError, McpAuthError, McpClientError, ProviderError) as exc:
+            flush_unrecorded_traces()
             msg = exc.message
             if wrote_mutation:
                 msg += (
@@ -2150,6 +4075,7 @@ class GenieOrchestrator:
                         bearer_token,
                         timeout_seconds=min(5.0, max(1.0, remaining_budget())),
                     ) as recon_mcp:
+                        active_mcp_clients.append(recon_mcp)
                         rc = await recon_mcp.call_tool("view_cart", {})
                         record_trace(recon_mcp.traces[-1])
                         rc_full = rc.server_data if rc.server_data is not None else rc.data
@@ -2163,7 +4089,7 @@ class GenieOrchestrator:
                                 cart=snap,
                             )
                 except Exception:
-                    pass
+                    flush_unrecorded_traces()
             yield ErrorEvent(
                 conversation_id=snapshot.id,
                 turn_id=turn_id,
@@ -2193,10 +4119,13 @@ class GenieOrchestrator:
                 tool_calls_count=tool_calls_ok + tool_calls_fail,
             )
         finally:
+            flush_unrecorded_traces()
             if not persisted:
-                self._store.release_turn_lease_on_error(
-                    user_id=user_id,
-                    conversation_id=snapshot.id,
-                    turn_id=turn_id,
-                    audit_entries=audit_entries,
+                await anyio.to_thread.run_sync(
+                    lambda: self._store.release_turn_lease_on_error(
+                        user_id=user_id,
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        audit_entries=audit_entries,
+                    )
                 )

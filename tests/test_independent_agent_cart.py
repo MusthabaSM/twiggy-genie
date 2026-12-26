@@ -94,7 +94,10 @@ async def test_looser_model_fields_never_replace_session_constraints(lab, propos
     events = await lab.turn("Add D2114 please.", add(**proposed))
     current = await lab.cart()
     if proposed.get("quantity") == 2:
-        assert current["is_empty"] and "BUDGET_EXCEEDED" in codes(events), current["total"]
+        # H-06 blocks silent quantity inflation pre-MCP (strictly stronger than BUDGET_EXCEEDED).
+        assert current["is_empty"] and bool(
+            {"BUDGET_EXCEEDED", "CART_MUTATION_NOT_AUTHORIZED"} & set(codes(events))
+        ), current["total"]
     else:
         saved = current["order_constraints"]
         assert (saved["budget"], saved["max_eta_minutes"], saved["diet"]) == ("299.99", 30, "veg")

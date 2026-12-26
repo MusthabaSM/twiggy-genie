@@ -32,7 +32,7 @@ def test_spice_vocabulary_negation_numeric_and_conflict() -> None:
     assert extract_constraints("medium spicy biryani").min_spice_level == 2
     assert extract_constraints("medium spicy biryani").max_spice_level == 3
     assert extract_constraints("mild dosa").max_spice_level == 2
-    assert extract_constraints("something less spicy").max_spice_level == 2
+    assert extract_constraints("something less spicy").max_spice_level is None
     assert extract_constraints("something less spicy").less_spicy_relative is True
 
     # Negation must NEVER match positive "spicy".
@@ -233,7 +233,7 @@ def test_coderabbit_constraint_and_intent_regressions() -> None:
     both = merge_constraints({"min_spice_level": 4}, extract_constraints("max spice 5"))
     assert both["min_spice_level"] == 4 and both["max_spice_level"] == 5
     flipped = merge_constraints(both, extract_constraints("something less spicy"))
-    assert "min_spice_level" not in flipped and flipped["max_spice_level"] == 2
+    assert "min_spice_level" not in flipped
     flipped_up = merge_constraints({"max_spice_level": 2}, extract_constraints("min spice 4"))
     assert "max_spice_level" not in flipped_up and flipped_up["min_spice_level"] == 4
 

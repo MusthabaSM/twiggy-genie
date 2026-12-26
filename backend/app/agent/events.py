@@ -66,6 +66,7 @@ class ToolCallResultEvent(BaseAgentEvent):
     latency_ms: int
     sanitized_summary: dict[str, Any] = Field(default_factory=dict)
     truncated: bool = False
+    structured_data: dict[str, Any] | None = None
 
 
 class ToolCallErrorEvent(BaseAgentEvent):
@@ -76,6 +77,7 @@ class ToolCallErrorEvent(BaseAgentEvent):
     error_code: str
     message: str
     retryable: bool = False
+    details: dict[str, Any] | None = None
 
 
 class CartUpdatedEvent(BaseAgentEvent):
@@ -102,7 +104,15 @@ class OrderPreviewEvent(BaseAgentEvent):
     tax: Decimal
     total: Decimal
     delivery_address: str
+    city: str | None = None
+    uses_city_fallback: bool | None = None
     estimated_eta_minutes: int
+    effective_budget: Decimal | None = None
+    remaining_budget: Decimal | None = None
+    effective_diet: str | None = None
+    excluded_allergens: list[str] | None = None
+    order_constraints: dict[str, Any] | None = None
+    special_instructions: str | None = None
     approval_instructions: str
 
 

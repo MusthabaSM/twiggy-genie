@@ -14,7 +14,10 @@ from app.core.config import settings
 from app.db import session as db_session
 from app.db.base import Base
 from app.db.session import (
+    COMPATIBLE_ALEMBIC_REVISIONS,
     EXPECTED_CATALOGUE_COUNTS,
+    REQUIRED_CHAT_TABLES,
+    REQUIRED_COMMERCE_TABLES,
     check_database_readiness,
     create_db_engine,
     get_db,
@@ -59,13 +62,15 @@ def test_ready_endpoint_returns_200_when_db_connected(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(health_module, "check_database_readiness", lambda: (True, None))
+    monkeypatch.setattr(health_module, "check_database_readiness", lambda **_kwargs: (True, None))
     response = client.get("/ready")
     assert response.status_code == 200
     assert response.json() == {
         "status": "ready",
         "database": "connected",
         "catalogue": "ready",
+        "schema": "compatible",
+        "configuration": "ready",
     }
 
 
@@ -76,13 +81,14 @@ def test_ready_endpoint_returns_503_when_db_unavailable(
     monkeypatch.setattr(
         health_module,
         "check_database_readiness",
-        lambda: (False, "OperationalError"),
+        lambda **_kwargs: (False, "OperationalError"),
     )
     response = client.get("/ready")
     assert response.status_code == 503
     body = response.json()
     assert body["status"] == "unavailable"
     assert body["database"] == "unavailable"
+    assert body["configuration"] == "unchecked"
     assert body["catalogue"] == "unavailable"
     assert body["error"]["code"] == "DATABASE_UNAVAILABLE"
     assert body["error"]["request_id"] == response.headers["X-Request-ID"]
@@ -100,6 +106,7 @@ def test_ready_endpoint_returns_503_on_empty_unmigrated_database(
         assert response.status_code == 503
         body = response.json()
         assert body["error"]["code"] == "DATABASE_SCHEMA_MISSING"
+        assert body["configuration"] == "unchecked"
         assert body["database"] == "connected"
         assert body["catalogue"] == "unavailable"
         assert body["error"]["request_id"] == "req-empty-db"
@@ -115,11 +122,43 @@ def test_check_database_readiness_detects_empty_partial_and_complete_catalogue()
         ready, reason = check_database_readiness(test_engine)
         assert (ready, reason) == (False, "schema_missing")
 
-        # Create minimal catalogue tables (empty rows)
+        # Catalogue tables only -> missing required chat tables
         with test_engine.begin() as conn:
             for table in EXPECTED_CATALOGUE_COUNTS:
                 conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
 
+        ready, reason = check_database_readiness(test_engine)
+        assert (ready, reason) == (False, "schema_missing")
+
+        # Add required chat tables without non-catalogue commerce tables -> schema_missing
+        with test_engine.begin() as conn:
+            for table in REQUIRED_CHAT_TABLES:
+                conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+        ready, reason = check_database_readiness(test_engine)
+        assert (ready, reason) == (False, "schema_missing")
+
+        # Add non-catalogue commerce tables but omit alembic_version
+        with test_engine.begin() as conn:
+            for table in REQUIRED_COMMERCE_TABLES:
+                conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+        ready, reason = check_database_readiness(test_engine)
+        assert (ready, reason) == (False, "migration_incompatible")
+
+        # Old migration revision (0002) rejected
+        with test_engine.begin() as conn:
+            conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL)"))
+            conn.execute(text("INSERT INTO alembic_version VALUES ('0002_checkout_context')"))
+        ready, reason = check_database_readiness(test_engine)
+        assert (ready, reason) == (False, "migration_incompatible")
+
+        # Current compatible head revision with empty catalogue
+        head_rev = next(iter(COMPATIBLE_ALEMBIC_REVISIONS))
+        with test_engine.begin() as conn:
+            conn.execute(text("DELETE FROM alembic_version"))
+            conn.execute(
+                text("INSERT INTO alembic_version VALUES (:rev)"),
+                {"rev": head_rev},
+            )
         ready, reason = check_database_readiness(test_engine)
         assert (ready, reason) == (False, "catalogue_not_ready")
 
@@ -142,6 +181,105 @@ def test_check_database_readiness_detects_empty_partial_and_complete_catalogue()
         test_engine.dispose()
 
 
+def test_ready_endpoint_rejects_incompatible_migration_and_missing_prod_config(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        health_module,
+        "check_database_readiness",
+        lambda **_kwargs: (False, "migration_incompatible"),
+    )
+    resp_mig = client.get("/ready")
+    assert resp_mig.status_code == 503
+    assert resp_mig.json()["error"]["code"] == "DATABASE_MIGRATION_INCOMPATIBLE"
+    assert resp_mig.json()["schema"] == "unavailable"
+    assert resp_mig.json()["configuration"] == "unchecked"
+
+    monkeypatch.setattr(
+        health_module,
+        "check_database_readiness",
+        lambda **_kwargs: (False, "config_incomplete"),
+    )
+    resp_cfg = client.get("/ready")
+    assert resp_cfg.status_code == 503
+    assert resp_cfg.json()["error"]["code"] == "CONFIGURATION_INVALID"
+    assert resp_cfg.json()["configuration"] == "invalid"
+    assert resp_cfg.json()["catalogue"] == "ready"
+    assert "GEMINI_API_KEY" not in resp_cfg.text
+    assert "AGENT_APPROVAL_KEY" not in resp_cfg.text
+
+
+def test_production_config_readiness_checks_fernet_and_gemini_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from app.db.session import check_production_config_readiness
+
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "agent_approval_key", "")
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    assert check_production_config_readiness() == (False, "config_incomplete")
+
+    valid_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setattr(settings, "agent_approval_key", valid_key)
+    assert check_production_config_readiness() == (False, "config_incomplete")
+
+    monkeypatch.setattr(settings, "gemini_api_key", "dummy-nonempty-key")
+    monkeypatch.setattr(settings, "cors_allowed_origins", ["https://twiggy-genie-ui.vercel.app"])
+    assert check_production_config_readiness() == (True, None)
+
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    assert check_production_config_readiness() == (False, "config_incomplete")
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+
+    monkeypatch.setattr(settings, "gemini_api_key", "your-gemini-api-key")
+    assert check_production_config_readiness() == (False, "config_incomplete")
+    monkeypatch.setattr(settings, "gemini_api_key", "dummy-nonempty-key")
+
+    monkeypatch.setattr(settings, "cors_allowed_origins", ["*"])
+    assert check_production_config_readiness() == (False, "config_incomplete")
+    monkeypatch.setattr(settings, "cors_allowed_origins", ["https://twiggy-genie-ui.vercel.app"])
+
+    monkeypatch.setattr(settings, "agent_approval_key", "not-a-valid-fernet-key")
+    assert check_production_config_readiness() == (False, "config_incomplete")
+
+
+def test_ready_endpoint_wires_check_config_true_in_production(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    test_engine = create_db_engine(f"sqlite:///{(tmp_path / 'ready.db').as_posix()}")
+    try:
+        head_rev = next(iter(COMPATIBLE_ALEMBIC_REVISIONS))
+        with test_engine.begin() as conn:
+            for table in (
+                set(EXPECTED_CATALOGUE_COUNTS)
+                | set(REQUIRED_COMMERCE_TABLES)
+                | set(REQUIRED_CHAT_TABLES)
+            ):
+                conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+            conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL)"))
+            conn.execute(text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": head_rev})
+            for table, count in EXPECTED_CATALOGUE_COUNTS.items():
+                rows = [{"id": idx} for idx in range(1, count + 1)]
+                conn.execute(text(f"INSERT INTO {table} (id) VALUES (:id)"), rows)
+
+        monkeypatch.setattr(db_session, "engine", test_engine)
+        monkeypatch.setattr(settings, "app_env", "production")
+        monkeypatch.setattr(settings, "agent_approval_key", "")
+        resp = client.get("/ready")
+        assert resp.status_code == 503
+        assert resp.json()["error"]["code"] == "CONFIGURATION_INVALID"
+        assert resp.json()["configuration"] == "invalid"
+        assert "AGENT_APPROVAL_KEY" not in resp.text
+    finally:
+        test_engine.dispose()
+
+
 def test_ready_endpoint_returns_503_on_partial_catalogue(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -149,7 +287,7 @@ def test_ready_endpoint_returns_503_on_partial_catalogue(
     monkeypatch.setattr(
         health_module,
         "check_database_readiness",
-        lambda: (False, "catalogue_not_ready"),
+        lambda **_kwargs: (False, "catalogue_not_ready"),
     )
     response = client.get("/ready")
     assert response.status_code == 503

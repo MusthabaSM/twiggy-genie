@@ -56,6 +56,32 @@ _ORDINALS: dict[str, int] = {
 }
 
 
+_UNICODE_PUNCT_TABLE = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u2032": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u2033": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+    }
+)
+
+
+def normalize_for_intent(text: str | None) -> str:
+    """Normalize Unicode punctuation for intent checks without mutating stored text."""
+    return (text or "").translate(_UNICODE_PUNCT_TABLE).strip()
+
+
 def _money_str(value: Decimal) -> str:
     return f"{value.quantize(Decimal('0.01')):.2f}"
 
@@ -79,6 +105,7 @@ class ExtractedConstraints:
     diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None
     exclude_allergens: list[str] = field(default_factory=list)
     budget: Decimal | None = None
+    requested_budget: Decimal | None = None
     budget_strict_under: bool = False
     max_eta_minutes: int | None = None
     min_spice_level: int | None = None
@@ -89,13 +116,14 @@ class ExtractedConstraints:
     quantity: int | None = None
     explicit_reset_spice: bool = False
     explicit_budget_change: bool = False
+    diet_clarification: str | None = None
     conflicts: list[str] = field(default_factory=list)
 
 
 def extract_constraints(text: str) -> ExtractedConstraints:
     """Extract normalized dietary, allergen, budget, ETA, spice, and city constraints."""
     out = ExtractedConstraints()
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     if not low:
         return out
 
@@ -105,17 +133,42 @@ def extract_constraints(text: str) -> ExtractedConstraints:
             out.city = city
             break
 
-    # Diet extraction: exclude negated mentions (e.g. "no non-veg") before matching affirmative.
+    # Diet extraction: detect genuinely ambiguous/negated restrictive diet statements.
+    # Affirmative "nonveg", "non-veg", and "non-vegetarian" are valid explicit requests.
+    if re.search(
+        r"\b(?:not\s+(?:non[\s-]*)?(?:veg(?:etarian)?|jain|eggetarian)|"
+        r"non[\s-]*(?:jain|eggetarian))\b",
+        low,
+    ):
+        out.diet_clarification = (
+            "Your dietary preference looks negated or ambiguous. "
+            "Could you confirm whether you want vegetarian, Jain, eggetarian, or non-vegetarian "
+            "options? Your existing profile restrictions remain active until clarified."
+        )
+
+    # Strip negated mentions (e.g. "no non-veg") before matching affirmative categories.
     diet_scan = re.sub(
         r"\b(?:no|not|without|avoid|exclude|skip|never)\s+"
         r"(?:non[\s-]*veg(?:etarian)?|veg(?:etarian)?|jain|eggetarian)\b",
         " ",
         low,
     )
+    # Only all-meat exclusions infer veg/eggetarian; single-meat exclusions ("no chicken") do not.
+    has_no_nonveg = bool(
+        re.search(
+            r"\b(?:no|without|avoid|exclude|skip|never)\s+(?:non[\s-]*veg(?:etarian)?|meat)\b"
+            r"|\bmeat[\s-]*free\b|\bmeatless\b",
+            low,
+        )
+    )
     if re.search(r"\bjain\b", diet_scan):
         out.diet = "jain"
     elif re.search(r"\beggetarian\b", diet_scan):
         out.diet = "eggetarian"
+    elif re.search(r"\b(?:vegetarian|veg)\s+only\b", diet_scan):
+        out.diet = "veg"
+    elif has_no_nonveg:
+        out.diet = "eggetarian" if re.search(r"\bwith\s+eggs?\b", low) else "veg"
     elif re.search(r"\bnon[\s-]*veg(?:etarian)?\b", diet_scan):
         out.diet = "nonveg"
     elif re.search(r"\bveg(?:etarian)?\b", diet_scan):
@@ -155,10 +208,17 @@ def extract_constraints(text: str) -> ExtractedConstraints:
         rf"([\d,]+(?:\.\d{{1,2}})?)\b{_non_money_unit}",
         low,
     )
+    # Budget extraction requires explicit money intent so "Set it to 2." never sets ₹2 budget,
+    # while "Raise it to 600." / "Increase my budget to ₹600." remain valid budget raises.
     update_budget_m = re.search(
-        rf"\b(?:raise|increase|change|update|set|bump)(?:\s+(?:my|the|it))?"
-        rf"(?:\s+budget)?\s+to\s+(?:₹|rs\.?|inr)?\s*"
-        rf"([\d,]+(?:\.\d{{1,2}})?)\b{_non_money_unit}",
+        rf"\b(?:raise|increase|bump)(?:\s+(?:my|the|it))?"
+        rf"(?:\s+(?:budget|limit|cap|spending))?\s+to\s*(?:₹|rs\.?|inr)?\s*"
+        rf"([\d,]+(?:\.\d{{1,2}})?)\b{_non_money_unit}"
+        rf"|\b(?:change|update|set)(?:\s+(?:my|the|it))?\s+"
+        rf"(?:budget|limit|cap|spending)\s+to\s*(?:₹|rs\.?|inr)?\s*"
+        rf"([\d,]+(?:\.\d{{1,2}})?)\b{_non_money_unit}"
+        rf"|\b(?:change|update|set)(?:\s+(?:my|the|it))?\s+to\s+"
+        rf"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{{1,2}})?)\b{_non_money_unit}",
         low,
     )
     incl_m = re.search(
@@ -172,19 +232,23 @@ def extract_constraints(text: str) -> ExtractedConstraints:
             if parsed == Decimal("0.00"):
                 out.conflicts.append("Strict budget under ₹0.00 cannot match any dish.")
             else:
+                out.requested_budget = parsed
                 out.budget = parsed - Decimal("0.01")
                 out.budget_strict_under = True
                 if re.search(r"\b(?:actually|instead|keep\s+it|change)\b", low):
                     out.explicit_budget_change = True
     elif update_budget_m:
-        parsed = _parse_decimal_safe(update_budget_m.group(1))
+        raw_bud = update_budget_m.group(1) or update_budget_m.group(2) or update_budget_m.group(3)
+        parsed = _parse_decimal_safe(raw_bud)
         if parsed is not None:
+            out.requested_budget = parsed
             out.budget = parsed
             out.budget_strict_under = False
             out.explicit_budget_change = True
     elif incl_m:
         parsed = _parse_decimal_safe(incl_m.group(1))
         if parsed is not None:
+            out.requested_budget = parsed
             out.budget = parsed
             out.budget_strict_under = False
             if re.search(r"\b(?:actually|budget\s+is)\b", low):
@@ -248,8 +312,8 @@ def extract_constraints(text: str) -> ExtractedConstraints:
         ):
             out.max_spice_level = 1
         elif re.search(r"\bless\s+spicy\b", low):
+            # Resolve strict upper bound (< original_dish.spice_level) in orchestrator.
             out.less_spicy_relative = True
-            out.max_spice_level = 2
         elif re.search(r"\bmild(?:ly\s+spicy)?\b", low):
             out.max_spice_level = 2
         elif re.search(r"\b(?:medium\s+spicy?|moderately\s+spicy)\b", low):
@@ -269,9 +333,11 @@ def extract_constraints(text: str) -> ExtractedConstraints:
     ):
         out.conflicts.append("Minimum spice level exceeds maximum spice level.")
 
-    # Quantity phrases (e.g., "make it two", "add 2 portions").
+    # Quantity phrases (never capture currency-prefixed budget values like "set budget to ₹200").
     qty_m = re.search(
-        r"\b(?:make\s+it|add|want|order|set\s+(?:quantity\s+)?to|quantity)\s+"
+        r"\b(?:make\s+it|(?:change|update|set)\s+(?:the\s+)?quantity\s+to|"
+        r"set\s+it\s+to|add|want|order|quantity(?:\s+to|\s+of)?)\s+"
+        r"(?!(?:₹|rs\.?|inr)\s*\d)"
         r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
         low,
     )
@@ -293,7 +359,14 @@ def merge_constraints(
     if delta.city is not None:
         merged["city"] = delta.city
     if delta.diet is not None:
-        merged["diet"] = delta.diet
+        existing_diet = str(merged.get("diet") or "").strip().lower()
+        if (
+            existing_diet in _DIET_STRICTNESS
+            and _DIET_STRICTNESS[delta.diet] < _DIET_STRICTNESS[existing_diet]
+        ):
+            merged["diet"] = existing_diet
+        else:
+            merged["diet"] = delta.diet
     if delta.exclude_allergens:
         prev = list(merged.get("exclude_allergens") or [])
         for code in delta.exclude_allergens:
@@ -301,13 +374,19 @@ def merge_constraints(
                 prev.append(code)
         merged["exclude_allergens"] = prev
     if delta.budget is not None:
-        effective = (
-            min(delta.budget, profile_budget) if profile_budget is not None else delta.budget
-        )
-        merged["budget"] = _money_str(effective)
-        merged["budget_strict_under"] = delta.budget_strict_under
+        if profile_budget is not None and profile_budget < delta.budget:
+            merged["budget"] = _money_str(profile_budget)
+            merged["requested_budget"] = _money_str(profile_budget)
+            merged["budget_strict_under"] = False
+        else:
+            merged["budget"] = _money_str(delta.budget)
+            req = delta.requested_budget if delta.requested_budget is not None else delta.budget
+            merged["requested_budget"] = _money_str(req)
+            merged["budget_strict_under"] = delta.budget_strict_under
     elif profile_budget is not None and "budget" not in merged:
         merged["budget"] = _money_str(profile_budget)
+        merged["requested_budget"] = _money_str(profile_budget)
+        merged["budget_strict_under"] = False
     if delta.max_eta_minutes is not None:
         merged["max_eta_minutes"] = delta.max_eta_minutes
     if delta.min_rating is not None:
@@ -328,6 +407,9 @@ def merge_constraints(
     elif delta.min_spice_level is not None and delta.max_spice_level is not None:
         merged["min_spice_level"] = delta.min_spice_level
         merged["max_spice_level"] = delta.max_spice_level
+    elif delta.less_spicy_relative:
+        # Clear any stale minimum spice bound while awaiting authoritative dish resolution.
+        merged.pop("min_spice_level", None)
     return merged
 
 
@@ -357,6 +439,7 @@ def enforce_effective_constraints(
     active: dict[str, Any],
     *,
     is_search: bool = False,
+    is_menu: bool = False,
     allow_constraint_change: bool = False,
     user_budget: Decimal | None = None,
 ) -> dict[str, Any]:
@@ -364,6 +447,7 @@ def enforce_effective_constraints(
 
     Model-generated arguments can tighten restrictions but never relax active budget, ETA, diet,
     allergen exclusions, city, or open_only. Raises ValueError on malformed numeric arguments.
+    Projects only schema-supported fields (e.g. MenuInput forbids max_eta_minutes).
     """
     out = dict(tool_args or {})
     if is_search:
@@ -410,18 +494,22 @@ def enforce_effective_constraints(
             effective = min(active_cap, model_cap) if model_cap is not None else active_cap
             out["budget"] = _money_str(effective)
 
-    # ETA: validate unconditionally and tighten with active deadline.
-    m_raw = out.get("max_eta_minutes")
-    if is_search or active.get("max_eta_minutes") is not None or m_raw is not None:
-        if active.get("max_eta_minutes") is not None:
-            a_eta = _safe_int_arg(active["max_eta_minutes"], field_name="max_eta_minutes")
-            if m_raw is not None:
-                m_eta = _safe_int_arg(m_raw, field_name="max_eta_minutes")
-                out["max_eta_minutes"] = min(a_eta, m_eta)
-            else:
-                out["max_eta_minutes"] = a_eta
-        elif m_raw is not None:
-            out["max_eta_minutes"] = _safe_int_arg(m_raw, field_name="max_eta_minutes")
+    # ETA: validate unconditionally and tighten with active deadline — skip projecting onto
+    # MenuInput (get_menu has extra="forbid" and no max_eta_minutes field; filtered post-fetch).
+    if is_menu:
+        out.pop("max_eta_minutes", None)
+    else:
+        m_raw = out.get("max_eta_minutes")
+        if is_search or active.get("max_eta_minutes") is not None or m_raw is not None:
+            if active.get("max_eta_minutes") is not None:
+                a_eta = _safe_int_arg(active["max_eta_minutes"], field_name="max_eta_minutes")
+                if m_raw is not None:
+                    m_eta = _safe_int_arg(m_raw, field_name="max_eta_minutes")
+                    out["max_eta_minutes"] = min(a_eta, m_eta)
+                else:
+                    out["max_eta_minutes"] = a_eta
+            elif m_raw is not None:
+                out["max_eta_minutes"] = _safe_int_arg(m_raw, field_name="max_eta_minutes")
 
     if is_search:
         a_min_raw = active.get("min_spice_level")
@@ -522,7 +610,7 @@ _EXPLICIT_NO_RE = re.compile(
 
 def parse_approval_text(text: str) -> Literal["approve", "reject", "other"]:
     """Accept ONLY standalone unambiguous affirmative/negative turns as approval signals."""
-    cleaned = (text or "").strip()
+    cleaned = normalize_for_intent(text)
     if not cleaned or "?" in cleaned:
         return "other"
     if _EXPLICIT_NO_RE.match(cleaned):
@@ -536,7 +624,7 @@ def parse_approval_text(text: str) -> Literal["approve", "reject", "other"]:
 
 def is_search_only_intent(text: str) -> bool:
     """Return True when the user asked only to browse/find options (blocks model mutations)."""
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     if re.search(
         r"\b(?:add|put|cart|order|checkout|place|buy|remove|delete|drop|swap|replace|"
         r"make\s+it|cancel|clear)\b",
@@ -554,7 +642,7 @@ def is_search_only_intent(text: str) -> bool:
 
 def is_preview_only_intent(text: str) -> bool:
     """True when the user asked only to preview/checkout without mutating cart items."""
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     if re.search(
         r"\b(?:add|put|remove|delete|drop|swap|replace|change|make\s+it|clear|empty|cancel)\b",
         low,
@@ -564,7 +652,7 @@ def is_preview_only_intent(text: str) -> bool:
 
 
 def is_checkout_intent(text: str) -> bool:
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     if re.search(r"\b(?:don'?t|do\s+not|not\s+yet|cancel|preview\s+off)\b", low):
         return False
     return bool(
@@ -577,7 +665,7 @@ def is_checkout_intent(text: str) -> bool:
 
 
 def is_cart_view_intent(text: str) -> bool:
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     return bool(
         re.match(
             r"^(?:what(?:'s|\s+is)\s+in\s+my\s+cart|show(?:\s+me)?\s+my\s+cart|view\s+cart|"
@@ -588,30 +676,48 @@ def is_cart_view_intent(text: str) -> bool:
 
 
 def is_track_intent(text: str) -> bool:
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     return bool(
         re.search(
-            r"\b(?:where\s+is\s+my\s+(?:food|order)|track(?:\s+my)?\s+order|order\s+status|"
-            r"status\s+of\s+my\s+order)\b",
+            r"\b(?:where\s+is\s+my\s+(?:food|order|(?:latest|previous|last|earlier|older)\s+order)|"
+            r"track(?:\s+my|\s+the)?(?:\s+(?:latest|current|previous|last|earlier|older))?\s+order|"
+            r"order\s+status|"
+            r"status\s+of\s+my(?:\s+(?:latest|current|previous|last|earlier|older))?\s+order|"
+            r"has\s+the\s+restaurant\s+accepted|"
+            r"can\s+i\s+(?:still\s+)?cancel\s+(?:it|my(?:\s+(?:latest|previous|last|earlier|older))?\s+order|the\s+order|this\s+order)|"
+            r"what\s+happened\s+to\s+my(?:\s+(?:latest|previous|last|earlier|older))?\s+order)\b",
             low,
         )
     )
 
 
 _CLAUSE_NEGATION_RE = re.compile(
-    r"\b(?:don'?t|do\s+not|never|not|without|skip|keep|avoid|can\s+i|could\s+i|should\s+i)\b",
+    r"\b(?:don'?t|do\s+not|never|not|without|skip|keep|avoid|can\s+i|could\s+i|should\s+i|"
+    r"no\s+longer|stop|abort)\b",
     re.IGNORECASE,
 )
 _UNCERTAINTY_OR_CONDITION_RE = re.compile(
     r"\b(?:maybe|perhaps|might|probably|possibly|unsure|not\s+sure|thinking\s+about|"
-    r"wonder(?:ing)?|if|unless|in\s+case|suppose)\b",
+    r"wonder(?:ing)?|if|unless|in\s+case|suppose|hypothetical(?:ly)?|only\s+if|"
+    r"only\s+after|only\s+when|after\s+i\s+confirm|when\s+i\s+confirm|once\s+i\s+confirm|"
+    r"until\s+i\s+confirm|what\s+happens|whether)\b",
+    re.IGNORECASE,
+)
+# Only a complete imperative can grant cancellation authority. Everything
+# outside this grammar stays read-only, even when a clause contains "cancel".
+_CANCEL_COMMAND = re.compile(
+    r"(?:please[ ,]+)?cancel\s+(?:it|(?:(?:my|the|this|that)\s+)?"
+    r"(?:(?:latest|current|previous|last|earlier|older)\s+)?order"
+    r"(?:\s+(?:(?:id|ref(?:erence)?)\s+)?#?[a-f0-9]{8}"
+    r"(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:…|\.{3})[a-f0-9]{4}))?)"
+    r"(?:\s+(?:now|immediately))?(?:,?\s+please)?[.!]*",
     re.IGNORECASE,
 )
 
 
 def _clause_is_affirmative(text: str, action_pattern: str) -> bool:
     """True only when an unambiguous, unconditional clause asserts action_pattern."""
-    cleaned = (text or "").strip()
+    cleaned = normalize_for_intent(text)
     if not cleaned or "?" in cleaned or _UNCERTAINTY_OR_CONDITION_RE.search(cleaned):
         return False
     for clause in re.split(r"[.!;,]+|\bbut\b", cleaned, flags=re.IGNORECASE):
@@ -623,14 +729,127 @@ def _clause_is_affirmative(text: str, action_pattern: str) -> bool:
 
 
 def is_cancel_order_intent(text: str) -> bool:
-    return _clause_is_affirmative(
-        text, r"\bcancel\s+(?:my\s+|the\s+|this\s+|that\s+)?order\b|\bcancel\s+it\b"
-    )
+    return _CANCEL_COMMAND.fullmatch(normalize_for_intent(text)) is not None
+
+
+def is_ambiguous_cancel_mention(text: str) -> bool:
+    """True when text mentions cancelling an order without clear authorization or clear refusal."""
+    cleaned = normalize_for_intent(text)
+    low = cleaned.lower()
+    if not re.search(r"\bcancell?(?:ed|ing)?\b", low):
+        return False
+    if not re.search(r"\b(?:order|it|if|unless|confirm|when|after)\b", low):
+        return False
+    if is_cancel_order_intent(cleaned) or is_track_intent(cleaned):
+        return False
+    # Clear unconditional refusal needs no clarification question.
+    if re.search(
+        r"\b(?:don'?t|do\s+not|never|no\s+longer)\s+"
+        r"(?:want\s+(?:to\s+|my\s+order\s+)?)?cancell?(?:ed|ing)?\b",
+        low,
+    ):
+        return False
+    return not re.search(r"\b(?:but\s+keep\s+it|keep\s+it\s+now)\b", low)
 
 
 def is_cancellation_authorized(text: str) -> bool:
     """True strictly when an affirmative non-question user clause authorizes cancellation."""
     return is_cancel_order_intent(text)
+
+
+_ADDR_ABBREVS = frozenset(
+    {
+        "st",
+        "rd",
+        "ave",
+        "blvd",
+        "ln",
+        "dr",
+        "ct",
+        "pl",
+        "sq",
+        "apt",
+        "no",
+        "bldg",
+        "fl",
+        "ext",
+        "sec",
+        "mr",
+        "mrs",
+        "ms",
+        "sr",
+        "jr",
+        "mt",
+        "ft",
+        "opp",
+        "nr",
+        "blk",
+    }
+)
+_ADDR_CLAUSE_BREAK_WORDS = frozenset(
+    {"preview", "checkout", "please", "cancel", "track", "confirm", "and", "then"}
+)
+
+
+def _split_address_clauses(text: str) -> list[str]:
+    """Split on clause/sentence breaks while preserving periods inside addresses (e.g. St.)."""
+    clauses: list[str] = []
+    for block in re.split(r"[;!?\n]+", text):
+        start = 0
+        for m in re.finditer(r"\.(?=\s|$)", block):
+            pos = m.start()
+            if pos == len(block) - 1:
+                continue
+            before = block[start:pos]
+            after = block[m.end() :].lstrip()
+            last_word_m = re.search(r"([A-Za-z]+)$", before)
+            next_word_m = re.match(r"([A-Za-z]+)", after)
+            last_word = last_word_m.group(1) if last_word_m else ""
+            next_word = next_word_m.group(1).lower() if next_word_m else ""
+            if (
+                last_word.lower() in _ADDR_ABBREVS or len(last_word) == 1
+            ) and next_word not in _ADDR_CLAUSE_BREAK_WORDS:
+                continue
+            clauses.append(block[start:pos].strip())
+            start = m.end()
+        clauses.append(block[start:].strip())
+    return [c for c in clauses if c]
+
+
+def extract_explicit_delivery_address(text: str) -> str | None:
+    """Extract a delivery address ONLY when explicitly stated by the user in this turn."""
+    cleaned = normalize_for_intent(text)
+    if not cleaned or "?" in cleaned:
+        return None
+    if _UNCERTAINTY_OR_CONDITION_RE.search(cleaned):
+        return None
+    address = None
+    for clause in _split_address_clauses(cleaned):
+        c = clause.strip()
+        if re.fullmatch(
+            r"(?:please )?(?:preview (?:my |the )?order|checkout)(?: please)?\.?", c, re.I
+        ):
+            continue
+        m = re.fullmatch(
+            r"(?:please[ ,]+)?(?:deliver(?:\s+it)?\s+to|(?:change|update|set)(?:\s+my)?"
+            r"\s+delivery\s+address\s+to|(?:my\s+)?(?:delivery\s+)?address(?:\s+is|\s*:)"
+            r"|ship(?:\s+it)?\s+to|drop(?:\s+it)?\s+at|send(?:\s+it)?\s+to)\s+(.+)",
+            c,
+            re.I,
+        )
+        if not m or address or _CLAUSE_NEGATION_RE.search(c):
+            return None
+        address = m[1].strip().strip(".,;:\"'")
+        if not 5 <= len(address) <= 500 or address.lower() in {
+            "me",
+            "here",
+            "there",
+            "home",
+            "work",
+            "office",
+        }:
+            return None
+    return address
 
 
 @dataclass(frozen=True, slots=True)
@@ -654,7 +873,11 @@ _CART_MUTATION_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _CONSTRAINT_CHANGE_CLAUSE_RE = re.compile(
-    r"\b(?:(?:raise|increase|change|update|set|bump)(?:\s+(?:my|the|it))?\s*(?:budget)?\s+to|"
+    r"\b(?:(?:raise|increase|bump)(?:\s+(?:my|the|it))?"
+    r"(?:\s+(?:budget|limit|cap|spending))?\s+to\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d{1,2})?|"
+    r"(?:change|update|set)(?:\s+(?:my|the|it))?\s+"
+    r"(?:budget|limit|cap|spending)\s+to|"
+    r"(?:change|update|set)(?:\s+(?:my|the|it))?\s+to\s+(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d{1,2})?|"
     r"actually\s+(?:my\s+)?budget|reset\s+(?:order\s+)?constraints?)\b",
     re.IGNORECASE,
 )
@@ -668,7 +891,7 @@ _PREVIEW_PHRASE_RE = re.compile(
 
 def classify_turn_permissions(text: str) -> TurnPermissions:
     """Default-deny write authorization: a model proposal alone never authorizes a mutation."""
-    cleaned = (text or "").strip()
+    cleaned = normalize_for_intent(text)
     if not cleaned:
         return TurnPermissions(False, False, False, False, False, False)
 
@@ -708,12 +931,22 @@ def classify_turn_permissions(text: str) -> TurnPermissions:
     )
 
 
-def parse_remove_target(text: str) -> tuple[Literal["dish_id", "pronoun", "name"], str | None]:
+def parse_remove_target(
+    text: str,
+) -> tuple[Literal["dish_id", "ordinal", "pronoun", "name"], str | int | None]:
     """Parse a deterministic removal request strictly without unrelated sole-item fallbacks."""
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
     did_m = re.search(r"\b(d\d{4})\b", low)
     if did_m:
         return "dish_id", did_m.group(1).upper()
+    ord_pattern = "|".join(re.escape(k) for k in _ORDINALS)
+    ord_m = re.search(
+        rf"\b(?:remove|delete|drop|take\s+off)\s+(?:the\s+|my\s+)?({ord_pattern})"
+        rf"(?:\s+(?:item|dish|line|one|option))?\b",
+        low,
+    )
+    if ord_m:
+        return "ordinal", _ORDINALS[ord_m.group(1)]
     if re.search(
         r"\b(?:remove|delete|drop|take)\s+(?:it|that|this|one|that\s+one|this\s+one|"
         r"the\s+item|the\s+dish|one\s+off)\b|\bminus\s+one\b",
@@ -744,9 +977,12 @@ def is_explicit_cart_clear_intent(text: str) -> bool:
 
 
 def is_make_it_quantity_intent(text: str) -> int | None:
-    low = (text or "").strip().lower()
+    low = normalize_for_intent(text).lower()
+    if re.search(r"\b(?:budget|under|below|up\s*to|within|rs\.?|inr)\b|₹", low):
+        return None
     m = re.match(
-        r"^(?:actually\s+)?(?:make\s+it|set\s+it\s+to)\s+"
+        r"^(?:actually\s+)?(?:make\s+it|set\s+it\s+to|"
+        r"(?:change|update|set)\s+(?:the\s+)?quantity\s+to)\s+"
         r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s+portions?)?[\s.!]*$",
         low,
     )
@@ -766,8 +1002,263 @@ def is_remove_one_intent(text: str) -> bool:
 def is_remove_referenced_intent(text: str) -> bool:
     return _clause_is_affirmative(
         text,
-        r"\b(?:remove\s+(?:that|it|the\s+\w+)|delete\s+(?:that|it))\b",
+        r"\b(?:remove\s+(?:that|it|the\s+\w+)|delete\s+(?:that|it|the\s+\w+)|"
+        r"drop\s+(?:that|it|the\s+\w+))\b",
     )
+
+
+def authorize_cart_mutation_args(
+    *,
+    user_text: str,
+    args: dict[str, Any],
+    allow_constraint_change: bool,
+    resolved_dish_id: str | None = None,
+    resolved_restaurant_id: str | None = None,
+    cart_restaurant_id: str | None = None,
+    cart_dish_ids: set[str] | None = None,
+    less_spicy_relative: bool = False,
+    pending_operation: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Bind LLM-proposed add_to_cart args strictly to explicit user intent and context."""
+    cleaned = normalize_for_intent(user_text)
+    low = cleaned.lower()
+    mode = str(args.get("mode") or "increment").strip().lower()
+
+    # Validated answer to a server-stored pending cart clarification inherits its exact op/qty.
+    if pending_operation is not None:
+        po_mode = str(pending_operation.get("mode") or "").strip().lower()
+        po_did = str(pending_operation.get("dish_id") or "").strip().upper()
+        po_qty = pending_operation.get("quantity")
+        arg_did = str(args.get("dish_id") or "").strip().upper()
+        arg_qty = 1 if args.get("quantity") is None else args.get("quantity")
+        arg_rest = str(args.get("restaurant_id") or "").strip().upper()
+        if po_mode and mode != po_mode:
+            return (
+                False,
+                f"Clarification authorized '{po_mode}', not '{mode}'.",
+            )
+        if po_did and arg_did != po_did:
+            return (
+                False,
+                f"Clarification authorized {po_did}, not {arg_did}.",
+            )
+        if isinstance(arg_qty, bool) or not isinstance(arg_qty, int):
+            return False, "Cart quantity must be an exact integer."
+        if po_qty is not None and arg_qty != int(po_qty):
+            return (
+                False,
+                f"Clarification authorized quantity {po_qty}, not {arg_qty}.",
+            )
+        if arg_rest:
+            allowed_rests = {r.upper() for r in (resolved_restaurant_id, cart_restaurant_id) if r}
+            if allowed_rests and arg_rest not in allowed_rests:
+                return (
+                    False,
+                    f"Refusing silent restaurant change to {arg_rest} without explicit consent.",
+                )
+        return True, None
+
+    absolute = re.search(r"\b(?:make\s+it|set|(?:change|update)\s+(?:the\s+)?quantity)\b", low)
+    if mode == "set" and not absolute:
+        return False, "An exact quantity update requires an explicit set request."
+    if mode == "increment" and absolute and not re.search(r"\badd\b", low):
+        return False, "An exact quantity request cannot increment a line."
+    if mode == "clear":
+        if not is_explicit_cart_clear_intent(cleaned):
+            return False, "Clearing your cart requires an explicit request to clear the cart."
+        return True, None
+
+    if mode == "set_constraints":
+        if not allow_constraint_change:
+            return False, "Changing order constraints requires an explicit request."
+        return True, None
+
+    if mode == "remove":
+        if not _clause_is_affirmative(cleaned, r"\b(?:remove|delete|drop|take\s+off)\b"):
+            return False, "Removing a dish requires an explicit removal request."
+    elif mode == "replace":
+        if not less_spicy_relative and not _clause_is_affirmative(
+            cleaned, r"\b(?:replace|swap|switch\s+to|change\s+(?:it\s+)?to|instead)\b"
+        ):
+            return False, "Replacing a cart item requires an explicit swap or replace request."
+        rep_old = str(args.get("replace_dish_id") or "").upper()
+        rep_arg = str(args.get("dish_id") or "").upper()
+        rep_body = re.split(r"\b(?:replace|swap|switch|change)\b", low, maxsplit=1)[-1]
+        if re.search(r"\b(?:with|for|to)\b", rep_body):
+            source, _, target = re.split(r"\b(with|for|to)\b", rep_body, maxsplit=1)
+        else:
+            source, target = rep_body, ""
+        sources = [d.upper() for d in re.findall(r"\bd\d{4}\b", source)]
+        targets = [d.upper() for d in re.findall(r"\bd\d{4}\b", target)]
+        if (sources and sources != [rep_old]) or (targets and targets != [rep_arg]):
+            return False, "The replacement does not match your requested dishes."
+        if not sources and cart_dish_ids and len(cart_dish_ids) > 1:
+            return False, "Which cart item would you like to replace?"
+        if cart_dish_ids is not None and rep_old and rep_old not in cart_dish_ids:
+            return False, f"Cannot replace {rep_old} because it is not in your current cart."
+    elif mode in {"increment", "set"}:
+        if not _clause_is_affirmative(
+            cleaned,
+            r"\b(?:add|put|append|include|make\s+it|set\s+(?:it|the\s+quantity|quantity)|"
+            r"(?:change|update|increase|decrease|reduce)\s+(?:the\s+)?quantity|"
+            r"buy|grab|order|want|take\s+(?:one|two|three|\d+)|add\s+another)\b",
+        ):
+            return False, "Modifying cart items requires an explicit affirmative request."
+    else:
+        return False, f"Unsupported cart operation '{mode}'."
+
+    explicit_dish_ids = [m.group(1).upper() for m in re.finditer(r"\b(d\d{4})\b", low)]
+    arg_dish_id = str(args.get("dish_id") or "").upper()
+    or_alternatives = [seg.strip() for seg in re.split(r"\bor\b", low) if seg.strip()]
+    has_unconstrained_or_dish = len(or_alternatives) > 1 and any(
+        not re.search(r"\bd\d{4}\b", seg)
+        and not re.search(
+            r"\b(?:show|view|check|get|browse|see)\s+(?:me\s+)?(?:the\s+)?(?:menu|cart|orders?)\b",
+            seg,
+        )
+        and bool(re.search(r"\b(?:dish|item|option|alternative|something|anything|another)\b", seg))
+        for seg in or_alternatives
+    )
+    if mode in {"increment", "set", "remove"} and explicit_dish_ids:
+        if arg_dish_id and arg_dish_id not in explicit_dish_ids and not has_unconstrained_or_dish:
+            return (
+                False,
+                f"Requested dish {explicit_dish_ids[0]} does not match proposed {arg_dish_id}.",
+            )
+    elif (
+        mode == "replace"
+        and len(explicit_dish_ids) >= 2
+        and arg_dish_id
+        and arg_dish_id not in explicit_dish_ids
+    ):
+        return (
+            False,
+            "Proposed replacement dish does not match the dish IDs you specified.",
+        )
+
+    if (
+        resolved_dish_id is not None
+        and mode in {"increment", "set"}
+        and arg_dish_id != resolved_dish_id
+    ):
+        return (
+            False,
+            f"Your selection resolved to {resolved_dish_id}; refusing switch to {arg_dish_id}.",
+        )
+
+    # Guard against silent cross-restaurant switches (ignoring menu-only browse references).
+    menu_only_rest_ids = {
+        (m.group(1) or m.group(2)).upper()
+        for m in re.finditer(
+            r"\b(?:check|show|get|view|browse)\s+(r\d{3})\s+menu\b|"
+            r"\bmenu\s+(?:of|for|at|from)\s+(r\d{3})\b",
+            low,
+        )
+    }
+    explicit_rest_ids = {
+        m.group(1).upper() for m in re.finditer(r"\b(r\d{3})\b", low)
+    } - menu_only_rest_ids
+    arg_rest_id = str(args.get("restaurant_id") or "").upper()
+    if arg_rest_id:
+        allowed_rests = set(explicit_rest_ids)
+        if resolved_restaurant_id:
+            allowed_rests.add(resolved_restaurant_id.upper())
+        if cart_restaurant_id:
+            allowed_rests.add(cart_restaurant_id.upper())
+        if allowed_rests and arg_rest_id not in allowed_rests:
+            return (
+                False,
+                f"Refusing silent restaurant change to {arg_rest_id} without explicit consent.",
+            )
+
+    # Guard exact quantity per dish/clause (prevents "add 2 D0001 and add 3 D0002" mismatch).
+    if mode in {"increment", "set"}:
+        proposed_qty = 1 if args.get("quantity") is None else args.get("quantity")
+        if isinstance(proposed_qty, bool) or not isinstance(proposed_qty, int):
+            return False, "Cart quantity must be an exact integer."
+        action_clauses = [
+            seg.strip() for seg in re.split(r"[.!;\n]+|\b(?:and|then)\b|,", low) if seg.strip()
+        ]
+        qty_scan_text = low
+        dish_clause_qty_override: int | None = None
+        if arg_dish_id:
+            dish_pat = re.escape(arg_dish_id.lower())
+            dish_clauses = [c for c in action_clauses if re.search(rf"\b{dish_pat}\b", c)]
+            if dish_clauses:
+                qty_scan_text = " ; ".join(dish_clauses)
+                # Handle "2 portions of D0002" / "3 D0002" inside an "or" branch without a verb.
+                for dc in dish_clauses:
+                    for alt in re.split(r"\bor\b", dc):
+                        if re.search(rf"\b{dish_pat}\b", alt):
+                            direct_m = re.search(
+                                rf"\b(\d+|one|a|an|two|three|four|five|six|seven|eight|nine|ten)"
+                                rf"(?:\s+(?:portions?|plates?|bowls?|x))?(?:\s+of)?\s+{dish_pat}\b",
+                                alt,
+                            )
+                            if direct_m:
+                                raw_d = direct_m.group(1)
+                                dish_clause_qty_override = (
+                                    int(raw_d) if raw_d.isdigit() else _WORD_NUMBERS.get(raw_d)
+                                )
+                                break
+        qty_count_m = re.search(
+            r"\b(?:set|change|update)\s+(?:the\s+)?quantity\s+(?:of|for)\s+\S+\s+to\s+"
+            r"(\d+|one|a|an|two|three|four|five|six|seven|eight|nine|ten)\b"
+            r"|\b(?:add|put|buy|grab|order|want|make\s+it|"
+            r"(?:set|change|update)\s+(?:it|the\s+quantity|quantity)\s+to|take)\s+"
+            r"(?!(?:₹|rs\.?|inr)\s*\d)"
+            r"(\d+|one|a|an|two|three|four|five|six|seven|eight|nine|ten)\b",
+            qty_scan_text,
+        )
+        expected_qty: int | None = None
+        if dish_clause_qty_override is not None:
+            expected_qty = dish_clause_qty_override
+        elif qty_count_m:
+            raw_c = qty_count_m.group(1) or qty_count_m.group(2)
+            expected_qty = int(raw_c) if raw_c.isdigit() else _WORD_NUMBERS.get(raw_c)
+        if expected_qty is not None:
+            allowed_quantities: set[int] = {expected_qty}
+            for fb_m in re.finditer(
+                r"\b(?:fall\s+back\s+to|otherwise(?:\s+just|\s+add)?|or\s+just|drop\s+to)\s+"
+                r"(\d+|one|a|an|two|three|four|five|six|seven|eight|nine|ten)\b"
+                r"|\b\d+\s+or\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+                low,
+            ):
+                fb_raw = fb_m.group(1) or fb_m.group(2)
+                fb_val = int(fb_raw) if fb_raw.isdigit() else _WORD_NUMBERS.get(fb_raw)
+                if fb_val is not None:
+                    allowed_quantities.add(fb_val)
+            # In "Add 6 portions or dish D9999", only a truly bare alternative permits qty 1.
+            if (
+                arg_dish_id
+                and len(or_alternatives) > 1
+                and any(
+                    arg_dish_id.lower() in seg
+                    and not re.search(
+                        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b", seg
+                    )
+                    for seg in or_alternatives[1:]
+                )
+            ):
+                allowed_quantities.add(1)
+            if allowed_quantities and proposed_qty not in allowed_quantities:
+                return (
+                    False,
+                    f"Requested quantity {expected_qty} does not match proposed {proposed_qty}.",
+                )
+        elif mode == "set":
+            return (
+                False,
+                "Could not determine the exact quantity for this update; please specify it.",
+            )
+        elif mode == "increment" and proposed_qty > 1:
+            return (
+                False,
+                f"Refusing to add {proposed_qty} portions when no quantity greater than 1 was "
+                "requested.",
+            )
+
+    return True, None
 
 
 # ---------------------------------------------------------------------------

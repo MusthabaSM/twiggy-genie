@@ -19,6 +19,8 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
+import anyio
+
 from app.agent.constraints import parse_approval_text
 from app.agent.contracts import (
     PendingPreviewRef,
@@ -44,6 +46,7 @@ from app.agent.state import (
     ConversationState,
     ConversationStoreProtocol,
     PendingApprovalRecord,
+    compute_confirmation_correlation_digest,
     compute_constraints_hash,
 )
 from app.schemas.cart import CartSnapshot
@@ -175,12 +178,39 @@ class ApprovalGate:
         seq_fn,
         ui_ref: PendingPreviewRef,
         safe_preview: dict[str, Any],
+        effective_diet: str | None = None,
+        excluded_allergens: list[str] | None = None,
     ) -> tuple[list[AgentEvent], str]:
         delivery = safe_preview.get("delivery") or {}
         address = str(delivery.get("address") or "")
+        city_val = str(delivery.get("city")).strip() if delivery.get("city") else None
+        uses_fallback = (
+            bool(delivery.get("uses_city_fallback"))
+            if "uses_city_fallback" in delivery and delivery.get("uses_city_fallback") is not None
+            else None
+        )
         eta = int(safe_preview.get("estimated_eta_minutes") or 0)
         total = Decimal(str(safe_preview["total"])).quantize(Decimal("0.01"))
         items = list(safe_preview.get("items") or [])
+        eff_budget_raw = safe_preview.get("effective_budget")
+        rem_budget_raw = safe_preview.get("remaining_budget")
+        eff_budget = (
+            Decimal(str(eff_budget_raw)).quantize(Decimal("0.01"))
+            if eff_budget_raw is not None
+            else None
+        )
+        rem_budget = (
+            Decimal(str(rem_budget_raw)).quantize(Decimal("0.01"))
+            if rem_budget_raw is not None
+            else None
+        )
+        raw_constraints = safe_preview.get("order_constraints")
+        safe_constraints = dict(raw_constraints) if isinstance(raw_constraints, dict) else None
+        special_instr = (
+            str(safe_preview["special_instructions"]).strip()
+            if safe_preview.get("special_instructions")
+            else None
+        )
         events: list[AgentEvent] = [
             OrderPreviewEvent(
                 conversation_id=conversation_id,
@@ -196,10 +226,21 @@ class ApprovalGate:
                 tax=Decimal(str(safe_preview["tax"])).quantize(Decimal("0.01")),
                 total=total,
                 delivery_address=address,
+                city=city_val,
+                uses_city_fallback=uses_fallback,
                 estimated_eta_minutes=eta,
-                approval_instructions=str(
-                    safe_preview.get("approval_instructions")
-                    or "Confirm explicitly to place this simulated order."
+                effective_budget=eff_budget,
+                remaining_budget=rem_budget,
+                effective_diet=effective_diet,
+                excluded_allergens=list(excluded_allergens) if excluded_allergens else None,
+                order_constraints=safe_constraints,
+                special_instructions=special_instr,
+                approval_instructions=(
+                    "Because this total exceeds ₹2,000.00, two separate explicit "
+                    "confirmations are required before placing this simulated order."
+                    if ui_ref.requires_extra_approval
+                    else "Review the total and delivery details, then confirm explicitly to "
+                    "place this simulated order."
                 ),
             ),
             ApprovalRequiredEvent(
@@ -216,9 +257,7 @@ class ApprovalGate:
                 ),
             ),
         ]
-        summary_lines = [
-            f"Order preview for **{ui_ref.restaurant_name}** [{ui_ref.restaurant_id}]:"
-        ]
+        summary_lines = [f"Order preview for **{ui_ref.restaurant_name}**:"]
         for item in items:
             summary_lines.append(
                 f"- {item.get('dish_name')} × {item.get('quantity')} — ₹{item.get('line_total')}"
@@ -244,6 +283,7 @@ class ApprovalGate:
         mcp: McpToolClient,
         seq_fn,
         on_before_mutation: Callable[[], Awaitable[None]] | None = None,
+        on_before_place_order: Callable[[UUID, UUID, str], Awaitable[None]] | None = None,
     ) -> ApprovalGateOutcome:
         """Process structured button actions or standalone approval turns outside the LLM."""
         pending = snapshot.pending_approval
@@ -321,12 +361,14 @@ class ApprovalGate:
                         ),
                         events=events,
                     )
-                self._store.consume_pending_approval_atomic(
-                    user_id=snapshot.user_id,
-                    conversation_id=snapshot.id,
-                    turn_id=turn_id,
-                    preview_ref=pending.preview_ref,
-                    expected_stage=pending.stage,
+                await anyio.to_thread.run_sync(
+                    lambda: self._store.consume_pending_approval_atomic(
+                        user_id=snapshot.user_id,
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        preview_ref=pending.preview_ref,
+                        expected_stage=pending.stage,
+                    )
                 )
                 msg = (
                     "Preview cancelled. Your cart is still intact — "
@@ -387,12 +429,14 @@ class ApprovalGate:
                 )
             verdict = parse_approval_text(user_message)
             if verdict == "reject":
-                self._store.consume_pending_approval_atomic(
-                    user_id=snapshot.user_id,
-                    conversation_id=snapshot.id,
-                    turn_id=turn_id,
-                    preview_ref=pending.preview_ref,
-                    expected_stage=pending.stage,
+                await anyio.to_thread.run_sync(
+                    lambda: self._store.consume_pending_approval_atomic(
+                        user_id=snapshot.user_id,
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        preview_ref=pending.preview_ref,
+                        expected_stage=pending.stage,
+                    )
                 )
                 msg = "Okay, I cancelled that order preview. Your cart is unchanged."
                 events.append(
@@ -528,6 +572,49 @@ class ApprovalGate:
                 traces=traces,
             )
 
+        if live_cart.get("is_open") is False or live_cart.get("compatible_with_profile") is False:
+            issues = list(live_cart.get("constraint_issues") or [])
+            err_code = (
+                "CLOSED_RESTAURANT"
+                if live_cart.get("is_open") is False
+                else (str(issues[0]) if issues else "CART_MODIFIED")
+            )
+            err_msg = (
+                "This kitchen is now closed. Update your cart and request a fresh preview."
+                if err_code == "CLOSED_RESTAURANT"
+                else (
+                    "Your cart no longer matches your current preferences or budget. "
+                    "Review your cart before confirming."
+                )
+            )
+            self._store.consume_pending_approval_atomic(
+                user_id=snapshot.user_id,
+                conversation_id=snapshot.id,
+                turn_id=turn_id,
+                preview_ref=pending.preview_ref,
+                expected_stage=pending.stage,
+            )
+            events.append(
+                ErrorEvent(
+                    conversation_id=snapshot.id,
+                    turn_id=turn_id,
+                    seq=seq_fn(),
+                    code=err_code,
+                    message=err_msg,
+                    retryable=False,
+                )
+            )
+            return ApprovalGateOutcome(
+                handled=True,
+                state="CART_ACTIVE",
+                pending_approval=None,
+                active_order_id=snapshot.active_order_id,
+                last_cart_version=int(live_cart.get("version") or 0) or None,
+                assistant_text=err_msg,
+                events=events,
+                traces=traces,
+            )
+
         # High-value orders (> ₹2,000.00): first explicit approval advances to stage 'high_value'
         # and waits for a DISTINCT subsequent explicit turn/button click!
         if pending.requires_extra_approval and pending.stage == "initial":
@@ -568,12 +655,14 @@ class ApprovalGate:
 
         # Final stage: atomically consume pending slot BEFORE invoking MCP place_order.
         try:
-            consumed = self._store.consume_pending_approval_atomic(
-                user_id=snapshot.user_id,
-                conversation_id=snapshot.id,
-                turn_id=turn_id,
-                preview_ref=pending.preview_ref,
-                expected_stage=expected_stage,
+            consumed = await anyio.to_thread.run_sync(
+                lambda: self._store.consume_pending_approval_atomic(
+                    user_id=snapshot.user_id,
+                    conversation_id=snapshot.id,
+                    turn_id=turn_id,
+                    preview_ref=pending.preview_ref,
+                    expected_stage=expected_stage,
+                )
             )
         except AgentError as exc:
             events.append(
@@ -649,12 +738,20 @@ class ApprovalGate:
             place_args["extra_approval_confirmed"] = True
             place_args["extra_approval_token"] = extra_token
 
-        if on_before_mutation is not None:
+        if on_before_place_order is not None:
+            await on_before_place_order(
+                snapshot.id,
+                consumed.preview_ref,
+                compute_confirmation_correlation_digest(confirmation_id),
+            )
+        elif on_before_mutation is not None:
             await on_before_mutation()
         try:
             placed_res = await mcp.call_tool("place_order", place_args)
             traces.extend(mcp.traces[-1:])
         except McpClientError:
+            if mcp.traces and (not traces or traces[-1].call_id != mcp.traces[-1].call_id):
+                traces.extend(mcp.traces[-1:])
             # Ambiguous place_order failure: NEVER auto-retry; reconcile authoritative cart state.
             recon_msg = (
                 "Order placement encountered a network/timeout error. I did not retry "
@@ -662,12 +759,14 @@ class ApprovalGate:
             )
             try:
                 recon = await mcp.call_tool("view_cart", {})
-                traces.extend(mcp.traces[-1:])
+                if mcp.traces and (not traces or traces[-1].call_id != mcp.traces[-1].call_id):
+                    traces.extend(mcp.traces[-1:])
                 full_recon = recon.server_data if recon.server_data is not None else recon.data
                 if recon.ok and full_recon and full_recon.get("is_empty"):
                     recon_msg += " Your cart is now empty, which may indicate the order succeeded."
             except McpClientError:
-                pass
+                if mcp.traces and (not traces or traces[-1].call_id != mcp.traces[-1].call_id):
+                    traces.extend(mcp.traces[-1:])
             events.append(
                 ErrorEvent(
                     conversation_id=snapshot.id,
@@ -717,11 +816,13 @@ class ApprovalGate:
 
         order_id = UUID(str(placed["order_id"]))
         # Persist confirmed order_id immediately BEFORE optional view_cart refresh or yields.
-        self._store.record_placed_order_atomic(
-            user_id=snapshot.user_id,
-            conversation_id=snapshot.id,
-            turn_id=turn_id,
-            order_id=order_id,
+        await anyio.to_thread.run_sync(
+            lambda: self._store.record_placed_order_atomic(
+                user_id=snapshot.user_id,
+                conversation_id=snapshot.id,
+                turn_id=turn_id,
+                order_id=order_id,
+            )
         )
         total_dec = Decimal(str(placed["total"])).quantize(Decimal("0.01"))
         eta_min = int(placed["estimated_eta_minutes"])
@@ -762,9 +863,11 @@ class ApprovalGate:
         except (McpClientError, ValueError):
             pass
 
+        order_ref = str(order_id)
+        short_ref = f"{order_ref[:8]}…{order_ref[-4:]}" if len(order_ref) > 14 else order_ref
         msg = (
-            f"Simulated order placed! Order ID: {order_id} | {placed['restaurant_name']} | "
-            f"Total: ₹{total_dec:.2f} | ETA: {eta_min} min."
+            f"Your simulated order at {placed['restaurant_name']} (ref {short_ref}) is placed — "
+            f"₹{total_dec:.2f}, estimated in about {eta_min} min."
         )
         events.append(
             TextDeltaEvent(

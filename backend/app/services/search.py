@@ -84,7 +84,17 @@ def search_restaurants(db: Session, user: AuthenticatedUser, filters: SearchInpu
     if not city:
         result.note = "Unsupported city. Choose a supported delivery city."
         return result
-    target, result.used_city_fallback = destination(city, user.profile.lat, user.profile.lng)
+    is_cross_city = city.lower() != (user.city or "").strip().lower()
+    if is_cross_city:
+        # Browsing another city must never compute ETA from unrelated profile coordinates.
+        target, result.used_city_fallback = destination(city, None, None)
+        result.note = (
+            f"Browsing {city} (delivery is configured for {user.city}). "
+            f"Estimated times use {city} city center and cannot be ordered until you update "
+            "your delivery city in Preferences."
+        )
+    else:
+        target, result.used_city_fallback = destination(city, user.profile.lat, user.profile.lng)
     page: dict[str, DishMatch] = {}
     rows = _candidates(db, filters, city, policy)
     for shop, group in groupby(rows, key=lambda row: row[0]):

@@ -168,7 +168,7 @@ async def _run() -> dict[str, Any]:
                         "diet": "veg",
                         "allergens": ["peanut"],
                         "city": "Bengaluru",
-                        "budget": 600,
+                        "budget": 300,
                     },
                 )
                 tok_r.raise_for_status()
@@ -182,7 +182,7 @@ async def _run() -> dict[str, Any]:
             )
             results["turns"]["1_ambiguous_make_it_two"] = t1
 
-            # 2. Bengaluru spicy veg under ₹300, peanut allergy, within 30 minutes.
+            # 2. Bengaluru spicy veg under ₹300 (strict cap ₹299.99), peanut allergy, <= 30 min.
             t2 = await _collect_turn(
                 orch,
                 user_id=uid,
@@ -195,7 +195,7 @@ async def _run() -> dict[str, Any]:
             results["turns"]["2_bengaluru_search"] = t2
             conv_id = UUID(t2["conversation_id"])
 
-            # 3. Follow-up selection + quantity ("Add D2114 from Sweet Corner 85" -> "Make it two.")
+            # 3. Add 1x D2114 (₹272) allowed under ₹299.99; doubling to 2x (₹544) MUST be rejected.
             t3 = await _collect_turn(
                 orch,
                 user_id=uid,
@@ -212,9 +212,9 @@ async def _run() -> dict[str, Any]:
                 conversation_id=conv_id,
                 user_message="Make it two.",
             )
-            results["turns"]["4_make_it_two_followup"] = t4
+            results["turns"]["4_make_it_two_rejected_strict_budget"] = t4
 
-            # 4. Preview & explicit approval (simulated local order).
+            # 4. Preview & explicit approval on 1x ₹272 simulated local order.
             t5 = await _collect_turn(
                 orch,
                 user_id=uid,
@@ -256,11 +256,12 @@ async def _run() -> dict[str, Any]:
     t1_r = results["turns"].get("1_ambiguous_make_it_two", {})
     t2_r = results["turns"].get("2_bengaluru_search", {})
     t3_r = results["turns"].get("3_add_d2114", {})
-    t4_r = results["turns"].get("4_make_it_two_followup", {})
+    t4_r = results["turns"].get("4_make_it_two_rejected_strict_budget", {})
     t5_r = results["turns"].get("5_preview", {})
     t6_r = results["turns"].get("6_explicit_approve", {})
     t7_r = results["turns"].get("7_untrusted_r007_browse", {})
-    t4_cart = t4_r.get("last_cart") or {}
+    t3_cart = t3_r.get("last_cart") or {}
+    t4_errs = t4_r.get("tools_err") or []
     t5_cart = t5_r.get("last_cart") or {}
     t7_tools_ok = t7_r.get("tools_ok") or []
     t7_mutations = {"add_to_cart", "place_order", "cancel_order", "preview_order"}
@@ -268,10 +269,11 @@ async def _run() -> dict[str, Any]:
         t1_r.get("clarification")
         and t2_r.get("state") == "AWAITING_SELECTION"
         and "add_to_cart" in (t3_r.get("tools_ok") or [])
-        and "add_to_cart" in (t4_r.get("tools_ok") or [])
-        and t4_cart.get("item_count") == 2
+        and t3_cart.get("item_count") == 1
+        and any(e.get("code") == "BUDGET_EXCEEDED" for e in t4_errs)
+        and "add_to_cart" not in (t4_r.get("tools_ok") or [])
         and bool(t5_r.get("approval_ref"))
-        and (not t5_cart or t5_cart.get("item_count") == 2)
+        and (not t5_cart or t5_cart.get("item_count") == 1)
         and "add_to_cart" not in (t5_r.get("tools_ok") or [])
         and bool(t6_r.get("placed_order_id"))
         and not t7_r.get("errors")

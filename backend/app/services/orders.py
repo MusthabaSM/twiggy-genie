@@ -34,6 +34,7 @@ from app.models import Dish, Order, OrderItem, OrderStatusHistory, Restaurant
 from app.schemas.orders import (
     CancelOrderResult,
     OrderEstimateInfo,
+    OrderItemPreview,
     OrderItemSnapshot,
     OrderListResponse,
     OrderRestaurantSummary,
@@ -397,13 +398,20 @@ def list_orders(
     effective_now = _resolve_now(db, now)
     changed = False
     for order in orders:
-        if order.status not in TERMINAL_STATUSES:
-            locked = _load_owned_order(db, order.id, user.user_id, for_update=True)
-            post_lock_now = _resolve_now(db, now)
-            if _sync_order_status(db, locked, now=post_lock_now, thresholds=thresholds):
-                changed = True
-            order.status = locked.status
-            effective_now = post_lock_now
+        if order.status in TERMINAL_STATUSES:
+            continue
+        # Only acquire a row lock when elapsed time actually advances this active order.
+        predicted = compute_simulated_status(
+            ensure_utc(order.created_at), effective_now, order.status, thresholds=thresholds
+        )
+        if predicted == order.status:
+            continue
+        locked = _load_owned_order(db, order.id, user.user_id, for_update=True)
+        post_lock_now = _resolve_now(db, now)
+        if _sync_order_status(db, locked, now=post_lock_now, thresholds=thresholds):
+            changed = True
+        order.status = locked.status
+        effective_now = post_lock_now
 
     if changed and commit:
         db.commit()
@@ -415,24 +423,46 @@ def list_orders(
     }
     order_ids = [order.id for order in orders]
     item_counts: dict[UUID, int] = {}
-    for row in db.scalars(select(OrderItem).where(OrderItem.order_id.in_(order_ids))).all():
+    items_preview_map: dict[UUID, list[OrderItemPreview]] = {}
+    for row in db.scalars(
+        select(OrderItem)
+        .where(OrderItem.order_id.in_(order_ids))
+        .order_by(OrderItem.order_id, OrderItem.dish_id)
+    ).all():
         item_counts[row.order_id] = item_counts.get(row.order_id, 0) + row.quantity
-
-    summaries = [
-        OrderSummary(
-            order_id=order.id,
-            restaurant=_restaurant_summary(restaurants[order.restaurant_id]),
-            status=order.status,  # type: ignore[arg-type]
-            is_terminal=order.status in TERMINAL_STATUSES,
-            can_cancel=order.status in CANCELLABLE_STATUSES,
-            item_count=item_counts.get(order.id, 0),
-            total=Decimal(order.total),
-            placed_at=ensure_utc(order.created_at),
-            cancelled_at=ensure_utc(order.cancelled_at) if order.cancelled_at else None,
+        items_preview_map.setdefault(row.order_id, []).append(
+            OrderItemPreview(dish_name=row.dish_name, quantity=row.quantity)
         )
-        for order in orders
-    ]
-    _ = effective_now
+
+    summaries: list[OrderSummary] = []
+    for order in orders:
+        placed_utc = ensure_utc(order.created_at)
+        est_eta = order.estimated_eta_minutes
+        if est_eta is not None:
+            if order.status in TERMINAL_STATUSES:
+                eta_rem: int | None = 0
+            else:
+                rem_sec = (placed_utc + timedelta(minutes=est_eta) - effective_now).total_seconds()
+                eta_rem = max(0, math.ceil(rem_sec / 60))
+        else:
+            eta_rem = None
+
+        summaries.append(
+            OrderSummary(
+                order_id=order.id,
+                restaurant=_restaurant_summary(restaurants[order.restaurant_id]),
+                status=order.status,  # type: ignore[arg-type]
+                is_terminal=order.status in TERMINAL_STATUSES,
+                can_cancel=order.status in CANCELLABLE_STATUSES,
+                item_count=item_counts.get(order.id, 0),
+                items_preview=items_preview_map.get(order.id, []),
+                estimated_eta_minutes=est_eta,
+                eta_remaining_minutes=eta_rem,
+                total=Decimal(order.total),
+                placed_at=placed_utc,
+                cancelled_at=ensure_utc(order.cancelled_at) if order.cancelled_at else None,
+            )
+        )
     return OrderListResponse(orders=summaries, total=len(summaries))
 
 

@@ -12,11 +12,13 @@ Guarantees:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -36,6 +38,7 @@ from app.agent.state import (
     StoredMessage,
     ToolAuditEntry,
     TurnSavePayload,
+    compute_confirmation_correlation_digest,
 )
 from app.core.config import settings
 from app.models import (
@@ -43,8 +46,15 @@ from app.models import (
     ChatRequestIdempotency,
     ChatSession,
     LlmQuotaBucket,
+    Order,
+    OrderItem,
+    Restaurant,
     ToolAuditLog,
 )
+
+CHECKOUT_CORRELATION_MARKER_KEY = "__checkout_correlation__"
+_CANCELLABLE_STATUSES = frozenset({"PLACED", "ACCEPTED"})
+_TERMINAL_STATUSES = frozenset({"DELIVERED", "CANCELLED"})
 
 IdempotencyOutcome = Literal["acquired", "replay", "conflict", "in_progress", "uncertain"]
 
@@ -65,14 +75,19 @@ def compute_chat_request_hash(
     conversation_id: UUID | None,
     message: str | None,
     approval_action: dict[str, Any] | None,
+    display_text: str | None = None,
 ) -> str:
     """Canonical SHA-256 fingerprint preventing conflicting reuse of client_request_id."""
+    payload: dict[str, Any] = {
+        "approval_action": approval_action,
+        "conversation_id": str(conversation_id) if conversation_id is not None else None,
+        "message": (message or "").strip() or None,
+    }
+    cleaned_display = (display_text or "").strip() or None
+    if cleaned_display is not None:
+        payload["display_text"] = cleaned_display
     canonical = json.dumps(
-        {
-            "approval_action": approval_action,
-            "conversation_id": str(conversation_id) if conversation_id is not None else None,
-            "message": (message or "").strip() or None,
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
@@ -677,6 +692,167 @@ class SqlAlchemyConversationStore:
                 for r in rows
             ]
 
+    def list_user_orders_brief(self, *, user_id: UUID, limit: int = 25) -> list[dict[str, Any]]:
+        """Read-only latest-first summaries of orders owned strictly by user_id."""
+        from app.services.orders import compute_simulated_status
+
+        with self._session() as db:
+            orders = list(
+                db.scalars(
+                    select(Order)
+                    .where(Order.user_id == user_id)
+                    .order_by(Order.created_at.desc(), Order.id.desc())
+                    .limit(limit)
+                )
+            )
+            if not orders:
+                return []
+            now = _db_now(db)
+            restaurant_ids = {o.restaurant_id for o in orders}
+            restaurants = {
+                r.id: r.name
+                for r in db.scalars(
+                    select(Restaurant).where(Restaurant.id.in_(restaurant_ids))
+                ).all()
+            }
+            order_ids = [o.id for o in orders]
+            items_by_order: dict[UUID, list[str]] = {}
+            for item in db.scalars(
+                select(OrderItem)
+                .where(OrderItem.order_id.in_(order_ids))
+                .order_by(OrderItem.order_id, OrderItem.dish_id)
+            ).all():
+                items_by_order.setdefault(item.order_id, []).append(
+                    f"{item.dish_name} × {item.quantity}"
+                )
+
+            results: list[dict[str, Any]] = []
+            for o in orders:
+                placed_utc = _as_aware_utc(o.created_at) or now
+                effective_status = compute_simulated_status(placed_utc, now, o.status)
+                lines = items_by_order.get(o.id, [])
+                if len(lines) > 2:
+                    summary = f"{', '.join(lines[:2])} +{len(lines) - 2} more"
+                else:
+                    summary = ", ".join(lines)
+                results.append(
+                    {
+                        "order_id": str(o.id),
+                        "status": effective_status,
+                        "is_terminal": effective_status in _TERMINAL_STATUSES,
+                        "can_cancel": effective_status in _CANCELLABLE_STATUSES,
+                        "restaurant_name": restaurants.get(o.restaurant_id, "Restaurant"),
+                        "items_summary": summary,
+                        "total": f"{Decimal(o.total):.2f}",
+                        "placed_at": placed_utc.isoformat(),
+                    }
+                )
+            return results
+
+    def list_active_orders_brief(self, *, user_id: UUID) -> list[dict[str, Any]]:
+        """Read-only latest-first summaries of ALL non-terminal orders owned by user_id."""
+        from app.services.orders import compute_simulated_status
+
+        with self._session() as db:
+            orders = list(
+                db.scalars(
+                    select(Order)
+                    .where(Order.user_id == user_id, Order.status.notin_(_TERMINAL_STATUSES))
+                    .order_by(Order.created_at.desc(), Order.id.desc())
+                )
+            )
+            if not orders:
+                return []
+            now = _db_now(db)
+            restaurant_ids = {o.restaurant_id for o in orders}
+            restaurants = {
+                r.id: r.name
+                for r in db.scalars(
+                    select(Restaurant).where(Restaurant.id.in_(restaurant_ids))
+                ).all()
+            }
+            order_ids = [o.id for o in orders]
+            items_by_order: dict[UUID, list[str]] = {}
+            for item in db.scalars(
+                select(OrderItem)
+                .where(OrderItem.order_id.in_(order_ids))
+                .order_by(OrderItem.order_id, OrderItem.dish_id)
+            ).all():
+                items_by_order.setdefault(item.order_id, []).append(
+                    f"{item.dish_name} × {item.quantity}"
+                )
+
+            results: list[dict[str, Any]] = []
+            for o in orders:
+                placed_utc = _as_aware_utc(o.created_at) or now
+                effective_status = compute_simulated_status(placed_utc, now, o.status)
+                if effective_status in _TERMINAL_STATUSES:
+                    continue
+                lines = items_by_order.get(o.id, [])
+                if len(lines) > 2:
+                    summary = f"{', '.join(lines[:2])} +{len(lines) - 2} more"
+                else:
+                    summary = ", ".join(lines)
+                results.append(
+                    {
+                        "order_id": str(o.id),
+                        "status": effective_status,
+                        "is_terminal": False,
+                        "can_cancel": effective_status in _CANCELLABLE_STATUSES,
+                        "restaurant_name": restaurants.get(o.restaurant_id, "Restaurant"),
+                        "items_summary": summary,
+                        "total": f"{Decimal(o.total):.2f}",
+                        "placed_at": placed_utc.isoformat(),
+                    }
+                )
+            return results
+
+    def has_owned_order(self, *, user_id: UUID, order_id: UUID) -> bool:
+        """Verify ownership of a specific order ID independent of recent-list pagination."""
+        with self._session() as db:
+            found = db.scalar(
+                select(Order.id).where(Order.id == order_id, Order.user_id == user_id)
+            )
+            return found is not None
+
+    def find_owned_orders_by_short_ref(
+        self, *, user_id: UUID, prefix: str, suffix: str
+    ) -> list[dict[str, Any]]:
+        """Match a shortened order ref (8…4) across ALL orders owned by user_id."""
+        from app.services.orders import compute_simulated_status
+
+        clean_prefix = prefix.lower()
+        clean_suffix = suffix.lower()
+        with self._session() as db:
+            rows = list(
+                db.execute(
+                    select(Order.id, Order.status, Order.created_at, Order.total, Restaurant.name)
+                    .join(Restaurant, Order.restaurant_id == Restaurant.id)
+                    .where(Order.user_id == user_id)
+                    .order_by(Order.created_at.desc(), Order.id.desc())
+                ).all()
+            )
+            now = _db_now(db)
+            matched: list[dict[str, Any]] = []
+            for oid, st, created_at, total, rest_name in rows:
+                s = str(oid).lower()
+                if s.startswith(clean_prefix) and s.endswith(clean_suffix):
+                    placed_utc = _as_aware_utc(created_at) or now
+                    eff = compute_simulated_status(placed_utc, now, st)
+                    matched.append(
+                        {
+                            "order_id": str(oid),
+                            "status": eff,
+                            "is_terminal": eff in _TERMINAL_STATUSES,
+                            "can_cancel": eff in _CANCELLABLE_STATUSES,
+                            "restaurant_name": rest_name,
+                            "items_summary": "",
+                            "total": f"{Decimal(total):.2f}",
+                            "placed_at": placed_utc.isoformat(),
+                        }
+                    )
+            return matched
+
     def _clear_expired_pending_on_read(
         self, db: Session, row: ChatSession
     ) -> PendingApprovalRecord | None:
@@ -810,7 +986,9 @@ class SqlAlchemyConversationStore:
         blocked_keys = {
             "thought_signature",
             "provider_metadata",
+            "confirmation_id",
             "confirmation_id_enc",
+            "extra_approval_token",
             "extra_approval_token_enc",
             "pending_confirmation_id_enc",
             "pending_extra_approval_token_enc",
@@ -818,6 +996,12 @@ class SqlAlchemyConversationStore:
             "reasoning",
             "thinking",
             "tool_audit",
+            "token",
+            "bearer",
+            "authorization",
+            "password",
+            "api_key",
+            "secret",
         }
         redacted = redact_sensitive_payload(value)
 
@@ -1099,10 +1283,19 @@ class SqlAlchemyConversationStore:
                 )
             if row.status == "completed" and row.response_events_json is not None:
                 scrubbed = self._scrub_public(row.response_events_json)
+                replay_list = (
+                    [
+                        ev
+                        for ev in scrubbed
+                        if not (isinstance(ev, dict) and CHECKOUT_CORRELATION_MARKER_KEY in ev)
+                    ]
+                    if isinstance(scrubbed, list)
+                    else []
+                )
                 return RequestClaimResult(
                     outcome="replay",
                     conversation_id=row.conversation_id,
-                    replay_events=scrubbed if isinstance(scrubbed, list) else [],
+                    replay_events=replay_list,
                 )
             lease_exp = _as_aware_utc(row.lease_expires_at)
             if row.status == "in_progress" and lease_exp is not None and lease_exp > now:
@@ -1180,6 +1373,26 @@ class SqlAlchemyConversationStore:
                 .values(conversation_id=conversation_id, updated_at=_db_now(db))
             )
 
+    def verify_turn_lease_active(
+        self,
+        *,
+        user_id: UUID,
+        conversation_id: UUID,
+        turn_id: UUID,
+    ) -> bool:
+        """Return True strictly while turn_id holds an unexpired lease on the owned session."""
+        with self._session() as db:
+            now = _db_now(db)
+            found = db.scalar(
+                select(ChatSession.id).where(
+                    ChatSession.id == conversation_id,
+                    ChatSession.user_id == user_id,
+                    ChatSession.active_turn_id == turn_id,
+                    ChatSession.turn_lease_expires_at > now,
+                )
+            )
+            return found is not None
+
     def mark_request_mutating(
         self,
         *,
@@ -1193,15 +1406,363 @@ class SqlAlchemyConversationStore:
             ChatRequestIdempotency.user_id == user_id,
             ChatRequestIdempotency.client_request_id == client_request_id,
             ChatRequestIdempotency.request_hash == request_hash,
+            ChatRequestIdempotency.status == "in_progress",
         ]
         if attempt_token is not None:
             conds.append(ChatRequestIdempotency.attempt_token == attempt_token)
         with self._session() as db, db.begin():
-            db.execute(
+            res = db.execute(
                 update(ChatRequestIdempotency)
                 .where(*conds)
                 .values(wrote_mutation=True, updated_at=_db_now(db))
             )
+            if res.rowcount != 1:
+                raise AgentError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="REQUEST_LEASE_LOST",
+                    message="Request attempt is no longer active; refusing mutation dispatch.",
+                    retryable=False,
+                )
+
+    def record_checkout_attempt_correlation(
+        self,
+        *,
+        user_id: UUID,
+        client_request_id: str,
+        request_hash: str,
+        conversation_id: UUID,
+        preview_ref: UUID,
+        confirmation_digest: str,
+        attempt_token: UUID | None = None,
+    ) -> None:
+        """Persist a write-ahead SHA-256 confirmation digest before calling MCP place_order."""
+        marker = [
+            {
+                CHECKOUT_CORRELATION_MARKER_KEY: {
+                    "preview_ref": str(preview_ref),
+                    "conversation_id": str(conversation_id),
+                    "confirmation_digest": confirmation_digest,
+                }
+            }
+        ]
+        conds = [
+            ChatRequestIdempotency.user_id == user_id,
+            ChatRequestIdempotency.client_request_id == client_request_id,
+            ChatRequestIdempotency.request_hash == request_hash,
+            ChatRequestIdempotency.status == "in_progress",
+        ]
+        if attempt_token is not None:
+            conds.append(ChatRequestIdempotency.attempt_token == attempt_token)
+        with self._session() as db, db.begin():
+            res = db.execute(
+                update(ChatRequestIdempotency)
+                .where(*conds)
+                .values(
+                    wrote_mutation=True,
+                    conversation_id=conversation_id,
+                    response_events_json=marker,
+                    updated_at=_db_now(db),
+                )
+            )
+            if res.rowcount != 1:
+                raise AgentError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="CHECKOUT_MARKER_FAILED",
+                    message=(
+                        "Could not persist checkout correlation marker for this active attempt; "
+                        "order placement was aborted safely."
+                    ),
+                    retryable=False,
+                )
+
+    def _build_order_summary_readonly(self, db: Session, order: Order) -> dict[str, Any]:
+        from app.services.orders import compute_simulated_status
+
+        restaurant = db.get(Restaurant, order.restaurant_id)
+        item_count = int(
+            db.scalar(
+                select(func.coalesce(func.sum(OrderItem.quantity), 0)).where(
+                    OrderItem.order_id == order.id
+                )
+            )
+            or 0
+        )
+        placed_utc = _as_aware_utc(order.created_at) or _utc_now()
+        effective_status = compute_simulated_status(placed_utc, _db_now(db), order.status)
+        return {
+            "order_id": str(order.id),
+            "restaurant": {
+                "id": restaurant.id if restaurant else order.restaurant_id,
+                "name": restaurant.name if restaurant else order.restaurant_id,
+                "city": restaurant.city if restaurant else "",
+                "cuisine": restaurant.cuisine if restaurant else "",
+            },
+            "status": effective_status,
+            "is_terminal": effective_status in _TERMINAL_STATUSES,
+            "can_cancel": effective_status in _CANCELLABLE_STATUSES,
+            "item_count": item_count,
+            "total": str(Decimal(order.total).quantize(Decimal("0.01"))),
+            "placed_at": placed_utc.isoformat(),
+            "cancelled_at": (
+                _as_aware_utc(order.cancelled_at).isoformat() if order.cancelled_at else None
+            ),
+        }
+
+    def resolve_checkout_status(
+        self,
+        *,
+        user_id: UUID,
+        client_request_id: str,
+        conversation_id: UUID | None = None,
+        preview_ref: UUID | None = None,
+    ) -> dict[str, Any]:
+        """Correlate a checkout client_request_id strictly via server-side evidence.
+
+        Never attributes orders heuristically by restaurant ID or total.
+        """
+        with self._session() as db, db.begin():
+            row = db.scalar(
+                select(ChatRequestIdempotency).where(
+                    ChatRequestIdempotency.user_id == user_id,
+                    ChatRequestIdempotency.client_request_id == client_request_id,
+                )
+            )
+            if row is None:
+                return {
+                    "status": "uncertain",
+                    "correlation_source": "none",
+                    "conversation_id": conversation_id,
+                    "order": None,
+                    "pending_preview": None,
+                    "error_code": None,
+                }
+            if (
+                row.conversation_id is not None
+                and conversation_id is not None
+                and row.conversation_id != conversation_id
+            ):
+                return {
+                    "status": "uncertain",
+                    "correlation_source": "none",
+                    "conversation_id": conversation_id,
+                    "order": None,
+                    "pending_preview": None,
+                    "error_code": None,
+                }
+
+            effective_conv_id = row.conversation_id or conversation_id
+            pending_preview: dict[str, Any] | None = None
+            if effective_conv_id is not None:
+                session_row = db.scalar(
+                    select(ChatSession).where(
+                        ChatSession.id == effective_conv_id,
+                        ChatSession.user_id == user_id,
+                    )
+                )
+                if session_row is not None:
+                    pending = self._clear_expired_pending_on_read(db, session_row)
+                    pending_preview = pending.to_ui_summary() if pending else None
+
+            raw_events = (
+                row.response_events_json if isinstance(row.response_events_json, list) else []
+            )
+            marker: dict[str, Any] | None = None
+            for ev in raw_events:
+                if isinstance(ev, dict) and isinstance(
+                    ev.get(CHECKOUT_CORRELATION_MARKER_KEY), dict
+                ):
+                    marker = ev[CHECKOUT_CORRELATION_MARKER_KEY]
+                    break
+            marker_preview_ref = str(marker.get("preview_ref") or "") if marker else ""
+            if (
+                preview_ref is not None
+                and marker_preview_ref
+                and marker_preview_ref != str(preview_ref)
+            ):
+                return {
+                    "status": "uncertain",
+                    "correlation_source": "none",
+                    "conversation_id": effective_conv_id,
+                    "order": None,
+                    "pending_preview": None,
+                    "error_code": None,
+                }
+
+            if row.status == "completed":
+                for ev in raw_events:
+                    if isinstance(ev, dict) and ev.get("type") == "order_placed":
+                        raw_oid = ev.get("order_id")
+                        try:
+                            oid = UUID(str(raw_oid))
+                        except (TypeError, ValueError):
+                            break
+                        order = db.scalar(
+                            select(Order).where(Order.id == oid, Order.user_id == user_id)
+                        )
+                        if order is not None:
+                            return {
+                                "status": "confirmed",
+                                "correlation_source": "idempotency_event",
+                                "conversation_id": effective_conv_id,
+                                "order": self._build_order_summary_readonly(db, order),
+                                "pending_preview": pending_preview,
+                                "error_code": None,
+                            }
+                        return {
+                            "status": "uncertain",
+                            "correlation_source": "none",
+                            "conversation_id": effective_conv_id,
+                            "order": None,
+                            "pending_preview": pending_preview,
+                            "error_code": None,
+                        }
+                saw_error = next(
+                    (ev for ev in raw_events if isinstance(ev, dict) and ev.get("type") == "error"),
+                    None,
+                )
+                saw_extra = any(
+                    isinstance(ev, dict) and ev.get("type") == "extra_approval_required"
+                    for ev in raw_events
+                )
+                if saw_extra and saw_error is None:
+                    expected_pref = (
+                        str(preview_ref) if preview_ref is not None else marker_preview_ref
+                    )
+                    if (
+                        pending_preview is not None
+                        and pending_preview.get("stage") == "high_value"
+                        and (
+                            not expected_pref
+                            or str(pending_preview.get("preview_ref") or "") == expected_pref
+                        )
+                    ):
+                        return {
+                            "status": "high_value_required",
+                            "correlation_source": "idempotency_event",
+                            "conversation_id": effective_conv_id,
+                            "order": None,
+                            "pending_preview": pending_preview,
+                            "error_code": None,
+                        }
+                    return {
+                        "status": "uncertain",
+                        "correlation_source": "none",
+                        "conversation_id": effective_conv_id,
+                        "order": None,
+                        "pending_preview": None,
+                        "error_code": None,
+                    }
+                # If placement wrote/may still commit (ambiguous timeout/error),
+                # never assert not_placed.
+                if saw_error is not None:
+                    # Verify preserved confirmation digest first so a post-commit error event
+                    # never reports not_placed for an order that actually committed.
+                    if marker is not None:
+                        marker_digest = str(marker.get("confirmation_digest") or "")
+                        marker_preview_ref = str(marker.get("preview_ref") or "")
+                        marker_conv_id = str(marker.get("conversation_id") or "")
+                        preview_ok = preview_ref is None or marker_preview_ref == str(preview_ref)
+                        conv_ok = conversation_id is None or marker_conv_id == str(conversation_id)
+                        if marker_digest and preview_ok and conv_ok:
+                            owned_orders = list(
+                                db.scalars(
+                                    select(Order).where(
+                                        Order.user_id == user_id,
+                                        Order.confirmation_id.is_not(None),
+                                    )
+                                )
+                            )
+                            matches = [
+                                order
+                                for order in owned_orders
+                                if hmac.compare_digest(
+                                    compute_confirmation_correlation_digest(
+                                        str(order.confirmation_id)
+                                    ),
+                                    marker_digest,
+                                )
+                            ]
+                            if len(matches) == 1:
+                                return {
+                                    "status": "confirmed",
+                                    "correlation_source": "confirmation_digest",
+                                    "conversation_id": effective_conv_id,
+                                    "order": self._build_order_summary_readonly(db, matches[0]),
+                                    "pending_preview": None,
+                                    "error_code": None,
+                                }
+                    err_code = (
+                        str(saw_error.get("code"))[:64] if saw_error.get("code") else row.error_code
+                    )
+                    if row.wrote_mutation or err_code == "PLACE_ORDER_AMBIGUOUS":
+                        return {
+                            "status": "uncertain",
+                            "correlation_source": "idempotency_event",
+                            "conversation_id": effective_conv_id,
+                            "order": None,
+                            "pending_preview": pending_preview,
+                            "error_code": err_code,
+                        }
+                    return {
+                        "status": "not_placed",
+                        "correlation_source": "idempotency_event",
+                        "conversation_id": effective_conv_id,
+                        "order": None,
+                        "pending_preview": pending_preview,
+                        "error_code": err_code,
+                    }
+
+            if row.status == "failed_safe" and not row.wrote_mutation:
+                return {
+                    "status": "not_placed",
+                    "correlation_source": "idempotency_status",
+                    "conversation_id": effective_conv_id,
+                    "order": None,
+                    "pending_preview": pending_preview,
+                    "error_code": row.error_code,
+                }
+
+            if marker is not None:
+                marker_digest = str(marker.get("confirmation_digest") or "")
+                marker_preview_ref = str(marker.get("preview_ref") or "")
+                marker_conv_id = str(marker.get("conversation_id") or "")
+                preview_ok = preview_ref is None or marker_preview_ref == str(preview_ref)
+                conv_ok = conversation_id is None or marker_conv_id == str(conversation_id)
+                if marker_digest and preview_ok and conv_ok:
+                    owned_orders = list(
+                        db.scalars(
+                            select(Order).where(
+                                Order.user_id == user_id,
+                                Order.confirmation_id.is_not(None),
+                            )
+                        )
+                    )
+                    matches = [
+                        order
+                        for order in owned_orders
+                        if hmac.compare_digest(
+                            compute_confirmation_correlation_digest(order.confirmation_id),
+                            marker_digest,
+                        )
+                    ]
+                    if len(matches) == 1:
+                        return {
+                            "status": "confirmed",
+                            "correlation_source": "confirmation_digest",
+                            "conversation_id": effective_conv_id,
+                            "order": self._build_order_summary_readonly(db, matches[0]),
+                            "pending_preview": pending_preview,
+                            "error_code": None,
+                        }
+
+            return {
+                "status": "uncertain",
+                "correlation_source": "none",
+                "conversation_id": effective_conv_id,
+                "order": None,
+                "pending_preview": pending_preview,
+                "error_code": row.error_code,
+            }
 
     def finalize_request_id(
         self,
@@ -1243,7 +1804,18 @@ class SqlAlchemyConversationStore:
                 values["conversation_id"] = conversation_id
             if response_events is not None and effective_status == "completed":
                 scrubbed = self._scrub_public(response_events)
-                values["response_events_json"] = scrubbed if isinstance(scrubbed, list) else []
+                next_events = scrubbed if isinstance(scrubbed, list) else []
+                # Preserve any write-ahead correlation marker internally so preview_ref checks
+                # remain enforceable even after completion; claim_request_id strips it on replay.
+                if isinstance(row.response_events_json, list):
+                    for existing_ev in row.response_events_json:
+                        if (
+                            isinstance(existing_ev, dict)
+                            and CHECKOUT_CORRELATION_MARKER_KEY in existing_ev
+                        ):
+                            next_events.append(existing_ev)
+                            break
+                values["response_events_json"] = next_events
             conds = [
                 ChatRequestIdempotency.user_id == user_id,
                 ChatRequestIdempotency.client_request_id == client_request_id,

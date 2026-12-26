@@ -71,6 +71,13 @@ class OrderEstimateInfo(BaseModel):
     note: str | None = None
 
 
+class OrderItemPreview(BaseModel):
+    """Compact immutable dish line preview for order history cards."""
+
+    dish_name: str
+    quantity: int
+
+
 class OrderSummary(BaseModel):
     """Compact summary entry returned by GET /api/orders."""
 
@@ -80,6 +87,9 @@ class OrderSummary(BaseModel):
     is_terminal: bool
     can_cancel: bool
     item_count: int
+    items_preview: list[OrderItemPreview] = Field(default_factory=list)
+    estimated_eta_minutes: int | None = None
+    eta_remaining_minutes: int | None = None
     total: Decimal
     placed_at: datetime
     cancelled_at: datetime | None = None

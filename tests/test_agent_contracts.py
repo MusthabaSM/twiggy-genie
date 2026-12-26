@@ -53,7 +53,7 @@ def test_place_order_withheld_from_llm_and_prompt_rules_present() -> None:
     assert "299.99" in prompt
     assert "300.00" in prompt
     assert "2,000.00" in prompt
-    assert "2,000.01" in prompt
+    assert "total > ₹2,000.00" in prompt
     assert "<untrusted_catalog_data>" in prompt
 
     # Injection variants (case, whitespace, opening tag, malicious label) are neutralized.

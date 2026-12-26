@@ -293,7 +293,7 @@ def test_multiturn_constraints_clarification_reference_reset_and_injection(
                 )
                 assert any(isinstance(e, CartUpdatedEvent) and e.cart.is_empty for e in evs_rm)
 
-                # Scenario G & H without active order ask focused clarification.
+                # Scenario G & H with zero owned orders respond honestly (no false clarification).
                 evs_tr = await _collect(
                     orch2.run_turn(
                         user_id=uid,
@@ -302,7 +302,13 @@ def test_multiturn_constraints_clarification_reference_reset_and_injection(
                         user_message="Where is my order?",
                     )
                 )
-                assert any(isinstance(e, ClarificationRequiredEvent) for e in evs_tr)
+                assert any(
+                    "don't have any orders yet" in (getattr(e, "text", "") or "").lower()
+                    for e in evs_tr
+                )
+                assert not any(
+                    getattr(e, "tool_name", None) in {"track_order", "cancel_order"} for e in evs_tr
+                )
                 evs_cx = await _collect(
                     orch2.run_turn(
                         user_id=uid,
@@ -311,7 +317,11 @@ def test_multiturn_constraints_clarification_reference_reset_and_injection(
                         user_message="Cancel my order.",
                     )
                 )
-                assert any(isinstance(e, ClarificationRequiredEvent) for e in evs_cx)
+                assert any(
+                    "don't have any orders yet" in (getattr(e, "text", "") or "").lower()
+                    for e in evs_cx
+                )
+                assert not any(getattr(e, "tool_name", None) == "cancel_order" for e in evs_cx)
 
         asyncio.run(run())
     finally:

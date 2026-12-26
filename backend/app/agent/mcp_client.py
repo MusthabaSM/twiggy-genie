@@ -381,9 +381,20 @@ class McpToolClient:
             ) from exc
         except BaseException as exc:
             mapped = await self._unwrap_post_init_error(exc)
-            if mapped is None:
-                raise
             latency_ms = round((time.perf_counter() - started) * 1000)
+            if mapped is None:
+                self._traces.append(
+                    ToolExecutionTrace(
+                        call_id=call_id,
+                        tool_name=name,
+                        ok=False,
+                        latency_ms=latency_ms,
+                        sanitized_args=redact_sensitive_payload(payload_args),
+                        error_code="MCP_CANCELLED",
+                        error_message="MCP tool call was interrupted before completion.",
+                    )
+                )
+                raise
             self._traces.append(
                 ToolExecutionTrace(
                     call_id=call_id,

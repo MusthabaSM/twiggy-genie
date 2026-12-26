@@ -19,6 +19,32 @@ EXPECTED_CATALOGUE_COUNTS: dict[str, int] = {
     "dish_allergens": 3133,
 }
 
+REQUIRED_COMMERCE_TABLES: frozenset[str] = frozenset(
+    {
+        "users",
+        "user_profiles",
+        "auth_tokens",
+        "carts",
+        "cart_items",
+        "order_confirmations",
+        "orders",
+        "order_items",
+        "order_status_history",
+    }
+)
+
+REQUIRED_CHAT_TABLES: frozenset[str] = frozenset(
+    {
+        "chat_sessions",
+        "chat_messages",
+        "tool_audit_logs",
+        "llm_quota_buckets",
+        "chat_request_idempotency",
+    }
+)
+
+COMPATIBLE_ALEMBIC_REVISIONS: frozenset[str] = frozenset({"0004_chat_request_idempotency"})
+
 
 def create_db_engine(
     database_url: str,
@@ -73,8 +99,53 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def check_database_readiness(target_engine: Engine | None = None) -> tuple[bool, str | None]:
-    """Verify DB connectivity, required schema tables, and expected catalogue seed counts.
+_PLACEHOLDER_KEY_MARKERS: tuple[str, ...] = (
+    "your-",
+    "your_",
+    "placeholder",
+    "change-me",
+    "changeme",
+    "replace-me",
+    "example",
+)
+
+
+def check_production_config_readiness() -> tuple[bool, str | None]:
+    """Verify required production agent, origin, and encryption config without exposing values."""
+    if settings.app_env.strip().lower() != "production":
+        return (True, None)
+    if settings.llm_provider == "mock":
+        return (False, "config_incomplete")
+    origins = list(settings.cors_allowed_origins or [])
+    if any(not o.strip() or o.strip() == "*" for o in origins):
+        return (False, "config_incomplete")
+    approval_key = (settings.agent_approval_key or "").strip()
+    if not approval_key:
+        return (False, "config_incomplete")
+    try:
+        from cryptography.fernet import Fernet
+
+        Fernet(approval_key.encode("ascii"))
+    except Exception:
+        return (False, "config_incomplete")
+    if settings.llm_provider == "gemini":
+        gem_key = (settings.gemini_api_key or "").strip()
+        gem_low = gem_key.lower()
+        if (
+            not gem_key
+            or gem_key.startswith("<")
+            or any(marker in gem_low for marker in _PLACEHOLDER_KEY_MARKERS)
+        ):
+            return (False, "config_incomplete")
+    return (True, None)
+
+
+def check_database_readiness(
+    target_engine: Engine | None = None,
+    *,
+    check_config: bool = False,
+) -> tuple[bool, str | None]:
+    """Verify DB connectivity, required catalogue/chat tables, migration revision, and counts.
 
     Uses read-only lightweight queries and returns sanitized reason codes without credentials.
     """
@@ -86,8 +157,22 @@ def check_database_readiness(target_engine: Engine | None = None) -> tuple[bool,
                 return (False, "unexpected_result")
 
             existing_tables = set(inspect(conn).get_table_names())
-            if not set(EXPECTED_CATALOGUE_COUNTS).issubset(existing_tables):
+            required_tables = (
+                set(EXPECTED_CATALOGUE_COUNTS)
+                | set(REQUIRED_COMMERCE_TABLES)
+                | set(REQUIRED_CHAT_TABLES)
+            )
+            if not required_tables.issubset(existing_tables):
                 return (False, "schema_missing")
+
+            if "alembic_version" not in existing_tables:
+                return (False, "migration_incompatible")
+            revisions = {
+                str(r)
+                for r in conn.execute(text("SELECT version_num FROM alembic_version")).scalars()
+            }
+            if not revisions or not revisions.issubset(COMPATIBLE_ALEMBIC_REVISIONS):
+                return (False, "migration_incompatible")
 
             counts_row = (
                 conn.execute(
@@ -106,6 +191,11 @@ def check_database_readiness(target_engine: Engine | None = None) -> tuple[bool,
             for table_name, expected_count in EXPECTED_CATALOGUE_COUNTS.items():
                 if counts_row[table_name] != expected_count:
                     return (False, "catalogue_not_ready")
+
+        if check_config:
+            cfg_ok, cfg_reason = check_production_config_readiness()
+            if not cfg_ok:
+                return (False, cfg_reason)
 
         return (True, None)
     except (SQLAlchemyError, OSError, ValueError) as exc:

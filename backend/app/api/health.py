@@ -20,9 +20,17 @@ _READINESS_ERRORS: dict[str, tuple[str, str]] = {
         "DATABASE_SCHEMA_MISSING",
         "Required database schema is unavailable.",
     ),
+    "migration_incompatible": (
+        "DATABASE_MIGRATION_INCOMPATIBLE",
+        "Database migration revision is incompatible with this release.",
+    ),
     "catalogue_not_ready": (
         "CATALOGUE_NOT_READY",
         "Required catalogue data is missing or incomplete.",
+    ),
+    "config_incomplete": (
+        "CONFIGURATION_INVALID",
+        "Required production configuration is incomplete.",
     ),
 }
 
@@ -39,8 +47,8 @@ def health_check() -> dict[str, str]:
 
 @router.get("/ready", summary="Readiness check")
 def readiness_check(request: Request) -> JSONResponse:
-    """Verify database connectivity, required schema availability, and catalogue seed counts."""
-    ready, reason = check_database_readiness()
+    """Verify DB connectivity, schema/migration parity, catalogue counts, and prod config."""
+    ready, reason = check_database_readiness(check_config=True)
     req_id = resolve_request_id(request)
     if ready:
         return JSONResponse(
@@ -49,6 +57,8 @@ def readiness_check(request: Request) -> JSONResponse:
                 "status": "ready",
                 "database": "connected",
                 "catalogue": "ready",
+                "schema": "compatible",
+                "configuration": "ready",
             },
             headers={"X-Request-ID": req_id},
         )
@@ -65,7 +75,11 @@ def readiness_check(request: Request) -> JSONResponse:
     payload = build_error_payload(code=code, message=message, request_id=req_id)
     payload["status"] = "unavailable"
     payload["database"] = "unavailable" if code == "DATABASE_UNAVAILABLE" else "connected"
-    payload["catalogue"] = "unavailable"
+    payload["catalogue"] = "ready" if code == "CONFIGURATION_INVALID" else "unavailable"
+    payload["schema"] = (
+        "compatible" if code in {"CATALOGUE_NOT_READY", "CONFIGURATION_INVALID"} else "unavailable"
+    )
+    payload["configuration"] = "invalid" if code == "CONFIGURATION_INVALID" else "unchecked"
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload,
