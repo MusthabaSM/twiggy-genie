@@ -1,0 +1,98 @@
+@import 'tailwindcss';
+
+@theme {
+  /* Core brand — warm vermilion flame */
+  --color-brand-50: #fff4ef;
+  --color-brand-100: #ffe4d6;
+  --color-brand-200: #ffc5aa;
+  --color-brand-400: #f97343;
+  --color-brand-500: #f4511e;
+  --color-brand-600: #d94012;
+  /* WCAG AA+ button surface (>5.3:1 with #FFFFFF text) */
+  --color-brand-700: #c2360c;
+  --color-brand-800: #9a2c0c;
+
+  /* Warm editorial neutrals */
+  --color-canvas: #faf9f6;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f4f1eb;
+  --color-surface-muted: #ece8df;
+  --color-ink: #1c1917;
+  --color-ink-secondary: #57534e;
+  --color-ink-muted: #6e6963;
+  --color-border: #e7e5e4;
+  --color-border-strong: #d6d3d1;
+
+  /* Semantic food & status tokens (all AA-checked) */
+  --color-success: #15803d;
+  --color-success-soft: #eef8f1;
+  --color-warning: #a14b06;
+  --color-warning-soft: #fdf4e7;
+  --color-danger: #b91c1c;
+  --color-danger-soft: #fdf0f0;
+  --color-jain: #0f766e;
+  --color-jain-soft: #edf8f6;
+
+  /* Typography */
+  --font-sans:
+    'Plus Jakarta Sans', 'Noto Sans Tamil', 'Noto Sans', 'Segoe UI', system-ui, -apple-system,
+    sans-serif;
+
+  /* Radii & restrained shadows */
+  --radius-card: 16px;
+  --radius-control: 12px;
+  --shadow-soft: 0 1px 2px rgb(28 25 23 / 0.04), 0 8px 24px rgb(28 25 23 / 0.04);
+  --shadow-composer: 0 2px 6px rgb(28 25 23 / 0.05), 0 14px 32px rgb(28 25 23 / 0.06);
+  --shadow-drawer: 0 16px 48px rgb(28 25 23 / 0.14);
+}
+
+:root {
+  color-scheme: light;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  --sidebar-width: 248px;
+  --cart-width: 332px;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
+}
+
+body {
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+/* Consistent accessible keyboard focus ring across every interactive control */
+:focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.safe-area-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.safe-area-top {
+  padding-top: max(0rem, env(safe-area-inset-top));
+}
