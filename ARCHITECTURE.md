@@ -1,13 +1,13 @@
 # Twiggy Genie — Architecture
 
-**Status:** Production backend live & read-only `/mcp` smoke-verified at `https://twiggy-genie-seven-delta.vercel.app` (`main` at `066a5a7`, `0002_checkout_context` on dev & prod Neon, ALL 8 MCP tools). **Phase 5A–5C.5 implemented, CodeRabbit-reviewed (`76` files, `CR_EXIT=0`), verified locally, and locally checkpointed** on `feature/genie-agent` (`backend/app/agent/`: `GenieOrchestrator`, `ApprovalGate`, `constraints.py`, `state.py`, `_PreToolStreamGuard`, `LLMProvider`, `gemini-3.5-flash-lite`, `MockLLMProvider`, `McpToolClient`; `backend/app/services/{agent_store,approval_vault}.py` with UTC normalization + Pacific RPD reset & atomic SQLite conditional updates; `backend/app/api/chat.py` & `backend/app/schemas/chat.py` exposing `POST /api/chat/stream` + `GET /api/chat/sessions*` + durable `client_request_id` idempotency; `0003_agent_conversations` + `0004_chat_request_idempotency` verified on disposable SQLite & PG 18; **`437/437` repo tests, `70/70` independent regressions, `23` total live Gemini free-tier calls** — zero live calls in 5B.6/5C.5; [docs/AGENT_GUARDRAIL_REMEDIATION.md](docs/AGENT_GUARDRAIL_REMEDIATION.md), [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md), [docs/AGENT.md](docs/AGENT.md)). Shared dev & prod Neon remain intentionally at `0002_checkout_context`. Live Gemini re-check, React UI (`5D`), Vercel `AGENT_APPROVAL_KEY` + `0003`/`0004` deploy, and full live evaluations remain pending.
-**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), [docs/PRODUCTION_SMOKE_TEST.md](docs/PRODUCTION_SMOKE_TEST.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/CART.md](docs/CART.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/MCP.md](docs/MCP.md), [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
+**Status:** Production backend live & read-only `/mcp` smoke-verified at `https://twiggy-genie-seven-delta.vercel.app` (`main` at `066a5a7`, `0002_checkout_context` on dev & prod Neon, ALL 8 MCP tools). **Local release candidate (`feature/genie-agent`, Phase 5A–5E.1-R3):** React 19 + TS strict + Vite 6 + Tailwind v4 app (`frontend/`), Option A Vercel config (`frontend/vercel.json`), dual-approval checkout + SHA-256 confirmation-digest recovery (`GET /api/chat/checkout-status`), lazy `/orders` & `/orders/:orderId` workspace, typed `RecommendationAction` card isolation (`M-02`), strict cancellation & delivery-address authorization (`B-02`, `B-03`, `H-02`), exact cart mutation & relative spice enforcement (`H-06`, `H-07`), expanded `/ready` schema/config checks (`B-04`), M6 evaluation runner (`scripts/evaluations/`), `596/596` backend tests (incl. disposable PG 18 + `tests/evaluations`), `2× 61/61` default parallel Vitest, `497.21 kB` main JS (`155.58 kB` gzip), `0` npm audit vulns, `CO_PW=0` cross-origin E2E, and CodeRabbit #4 (`CR_REV=0`, `131` files). Shared dev & prod Neon remain intentionally at `0002_checkout_context` pending owner-authorized rollout ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §22).
+**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/PHASE_5E1_R3_REMEDIATION.md](docs/PHASE_5E1_R3_REMEDIATION.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), [docs/PRODUCTION_SMOKE_TEST.md](docs/PRODUCTION_SMOKE_TEST.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/CART.md](docs/CART.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/MCP.md](docs/MCP.md), [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ---
 
 ## 1. High-Level System Architecture
 
-Twiggy Genie is designed initially as a **single deployable modular monolith** in Python (FastAPI, managed with `uv`) backed by **PostgreSQL** (proposed managed provider: **Neon**) via **SQLAlchemy 2.x** and **Alembic**. Both external MCP clients and the Genie conversational UI execute strictly through the same `/mcp` tool contract and server-side guardrails.
+Twiggy Genie is a **FastAPI modular monolith** in Python 3.12 (managed with `uv`) backed by **PostgreSQL** (**Neon**) via **SQLAlchemy 2.x** and **Alembic**, paired with a separately deployable **React 19 + Vite + Tailwind** frontend (Option A). Both external MCP clients and the Genie conversational UI execute strictly through the same `/mcp` tool contract and server-side guardrails.
 
 ```mermaid
 flowchart LR
@@ -45,18 +45,19 @@ flowchart LR
 
 ---
 
-## 2. Database Relationships (`0002_checkout_context` on Neon + Additive `0003_agent_conversations` in Repo, 18 Tables Total)
+## 2. Database Relationships (`0002_checkout_context` on Neon + Additive `0003`–`0004` in Repo, 20 Tables Total incl. `alembic_version`)
 
 Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim without mutating source data. Commerce tables deployed on Neon (`0002_checkout_context`, 14 tables): `users`, `user_profiles`, `auth_tokens`, `restaurants`, `dishes`, `allergens`, `dish_allergens`, `user_allergens`, `carts` (with persistent `constraint_*` columns), `cart_items`, `order_confirmations` (with `items_snapshot`, `constraints_snapshot`, delivery/ETA snapshots, and `extra_approval_token_hash`), `orders` (with immutable delivery/ETA/instruction/preference snapshots), `order_items`, and `order_status_history` (plus `alembic_version` and expanded snapshot-immutability triggers; see [docs/DATABASE.md](docs/DATABASE.md)).
 
-**Additive Phase 5B tables (`0003_agent_conversations`, verified on disposable SQLite & PostgreSQL 18; NOT yet applied to shared dev or prod Neon):**
+**Additive Phase 5B–5C.5 tables (`0003_agent_conversations` + `0004_chat_request_idempotency`, verified on disposable SQLite & PostgreSQL 18; NOT yet applied to shared dev or prod Neon):**
 - `chat_sessions` — user-scoped conversation state (9 states), optimistic `version`, `active_turn_id`/`turn_lease_expires_at`, `constraints_json`, `display_context_json`, `pending_clarification_json`, Fernet-encrypted `pending_confirmation_id_enc` & `pending_extra_approval_token_enc` + binding columns, `active_order_id`, `last_cart_version`, `expires_at`
 - `chat_messages` — bounded, redacted sequential message history (`user` / `assistant` / `system_notice`, unique `(session_id, seq)`)
 - `tool_audit_logs` — sanitized MCP tool & LLM-step audit entries (latency, error codes, token usage, `model_id`)
 - `llm_quota_buckets` — multi-instance shared atomic RPM/RPD counters (`12 RPM` global, `450 RPD` global, `6 RPM` per user)
+- `chat_request_idempotency` — durable per-user `client_request_id` deduplication, write-ahead mutation & SHA-256 checkout correlation markers (`attempt_token`, `wrote_mutation`, `24h` TTL)
 
-Key Phase 1 hardening details:
-- **`GET /ready`** verifies DB connectivity (`SELECT 1`), required table existence (`restaurants`, `dishes`, `allergens`, `dish_allergens`), and exact expected seed counts (`120`, `3000`, `7`, `3133`) in one lightweight query — returning sanitized HTTP `503` when DB, schema, or catalogue data is missing.
+Key Phase 1 & Phase 5E.1-R3 hardening details:
+- **`GET /ready`** verifies DB connectivity (`SELECT 1`), required catalogue (4), commerce (9), and chat (5) table existence (`REQUIRED_COMMERCE_TABLES` + `REQUIRED_CHAT_TABLES`), compatible `alembic_version` revision (`0004_chat_request_idempotency`), exact expected seed counts (`120`, `3000`, `7`, `3133`), and production config (`APP_ENV=production` rejects `mock`, missing/invalid `AGENT_APPROVAL_KEY`, missing/placeholder `GEMINI_API_KEY`, and empty/`*` `CORS_ALLOWED_ORIGINS`) — returning sanitized HTTP `503` with `"configuration": "unchecked"` when DB/schema fails before config checks run.
 - **Deterministic city fallback coordinates:** `app.core.locations.CITY_FALLBACK_COORDINATES` (immutable `MappingProxyType`) defines dataset-derived centroids for all 6 supported cities (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`); unknown cities raise `ValueError`.
 - **Error correlation & sanitization:** `X-Request-ID` is persisted on `request.state` so outer `ServerErrorMiddleware` HTTP `500` responses include the correlation ID in both header and JSON body without leaking internals; `HTTPException` headers (`Allow`, `WWW-Authenticate`) are preserved; logging redacts quoted keys/values and sensitive DB URL query params.
 
@@ -192,7 +193,7 @@ erDiagram
     }
 ```
 
-> **Note:** Exact column names for `RESTAURANTS` and `DISHES` will be finalized directly against the dataset JSON/CSV schema during Phase 1 without modifying Codex's source files or dropping fields such as `spice_level = 0` or duplicate dish names with unique IDs.
+> **Note:** Exact implemented SQLAlchemy column definitions, constraints, triggers, and indexes across `0001`–`0004` are documented in [docs/DATABASE.md](docs/DATABASE.md) and `backend/app/models/__init__.py`. Original `spice_level` (`0–5`) and duplicate dish names with distinct `dish_id` values are preserved verbatim.
 
 ---
 
@@ -256,6 +257,49 @@ sequenceDiagram
 
 ---
 
+## 4.5. Agent Decision Flow, Order Lifecycle & Security Boundaries
+
+### Agent Decision Flow (`GenieOrchestrator.run_turn`)
+```mermaid
+flowchart TD
+    Req["POST /api/chat/stream (Bearer + client_request_id)"] --> Idemp["Durable idempotency & turn lease\n(chat_request_idempotency + chat_sessions)"]
+    Idemp --> Kind{"Request kind"}
+    Kind -->|approval_action| Gate["ApprovalGate (Fernet vault)\nverify preview_ref, Stage 1/2, expiry\n→ write-ahead SHA-256 marker\n→ MCP place_order"]
+    Kind -->|recommendation_action| Card["Typed card fast path (M-02)\nmenu/details/alternatives (read-only)\nor single eligible add_one"]
+    Kind -->|message| Auth["Deterministic intent & guard checks\n(strict _CANCEL_COMMAND, order refs,\nrelative spice, diet/allergen/budget)"]
+    Auth --> LLM["LLMProvider loop (place_order withheld)\n→ MCP tool calls w/ pre-dispatch guards\n→ post-fetch ETA/spice/budget verification"]
+    Card --> Save["Scrubbed persistence + SSE done"]
+    Gate --> Save
+    Auth -->|deterministic track/cancel/cart| Save
+    LLM --> Save
+```
+
+- `place_order` is withheld from `LLM_EXPOSED_MCP_TOOLS` — only explicit UI `approval_action` calls (`confirm_order`, `confirm_high_value` when `total > ₹2,000.00`) can invoke `place_order` after writing a SHA-256 correlation marker.
+- Catalogue names and descriptions are wrapped as `<untrusted_catalog_data>` and never grant mutation authority.
+
+### Order Lifecycle (Serverless Timestamp Simulator)
+```mermaid
+stateDiagram-v2
+    [*] --> PLACED : place_order (0s)
+    PLACED --> ACCEPTED : >= 30s
+    ACCEPTED --> PREPARING : >= 90s
+    PREPARING --> OUT_FOR_DELIVERY : >= 180s
+    OUT_FOR_DELIVERY --> DELIVERED : >= 300s
+    PLACED --> CANCELLED : cancel_order
+    ACCEPTED --> CANCELLED : cancel_order
+    DELIVERED --> [*]
+    CANCELLED --> [*]
+```
+- Authoritative state lives in PostgreSQL (`orders`, `order_status_history`), using `clock_timestamp()` after row locking (`FOR UPDATE`) — zero background threads or sleeps. `CANCELLED` and `DELIVERED` are strictly terminal.
+
+### Security & Ownership Boundaries
+- **Identity strictly from bearer token:** Never trusts `user_id` from request JSON or tool arguments; missing/foreign orders, sessions, confirmations, and carts return identical `404` / `ORDER_NOT_FOUND` responses.
+- **No secret persistence or exposure:** Passwords hashed with Argon2id; bearer tokens & `extra_approval_token` stored only as SHA-256 hashes; pending approval bindings encrypted with Fernet (`AGENT_APPROVAL_KEY`); logs redact credentials, confirmation IDs, and raw tokens.
+- **Cross-origin boundary:** Production CORS allowlists only the exact frontend Vercel origin (no `*`, no trailing slash); `/mcp` enforces strict DNS-rebinding host validation (`PUBLIC_BASE_URL` / `VERCEL_*` / `MCP_ALLOWED_HOSTS`).
+- **Two-stage checkout recovery:** `GET /api/chat/checkout-status` reconciles strictly by `idempotency_event` or constant-time SHA-256 `orders.confirmation_id` digest — never guesses by restaurant + total.
+
+---
+
 ## 5. Key Architectural Trade-offs
 
 | Decision | Benefit | Trade-off / Mitigation |
@@ -267,3 +311,9 @@ sequenceDiagram
 | **Lazy time-based order simulator** | Deterministic, survives restarts, requires no background worker daemon. | Status advances on read (`track_order` / UI poll); live SSE push is deferred to Phase 7 bonus. |
 | **Same `/mcp` tool path for Genie** | Guarantees parity with organizer's 15 hidden MCP tasks and zero shadow business rules. | Slight protocol overhead per tool call vs direct function call — worthwhile for contract fidelity and clean tracing. |
 | **Preserve `spice_level = 0` & duplicate dish names** | Faithful to source dataset, avoids silent data corruption. | UI/agent must key by `dish_id`, display `spice_level = 0` transparently (undocumented meaning), and clarify ambiguous dish-name requests. |
+
+
+## Phase 5D.2.1 Update (2026-12-25)
+
+- Reused `chat_messages.structured_payload` (zero migrations) to persist bounded, scrubbed presentation state (`recommendations`, `tool_activity`, `conversational_summary`, `error_meta`) so reloads restore interactive cards and tool traces without guessing from prose.
+- Frontend entry JS reduced from `545.80 kB` (`169.39 kB` gzip) to `451.10 kB` (`142.78 kB` gzip) via lazy `ChatWorkspace` and `LazyMotion` + `domAnimation` + `m`; dev dependencies upgraded (`vitest@5.1.2`, `vite@6.4.6`, `jsdom@31.3.0`) with zero `npm audit` vulnerabilities (prod & dev). See [docs/PHASE_5D21_REMEDIATION.md](docs/PHASE_5D21_REMEDIATION.md).

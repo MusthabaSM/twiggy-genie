@@ -141,7 +141,7 @@ Contains: `conversation_id`, `title`, `state`, `version`, `active_order_id`, `la
 | `message_start` | `state`, `is_new_conversation` | `{"conversation_id":"...","turn_id":"...","seq":0,"timestamp":"...","type":"message_start","state":"IDLE","is_new_conversation":true}` |
 | `text_delta` | `text` | `{"...","type":"text_delta","text":"Found ₹272 Mysore Masala Dosa."}` |
 | `tool_call_start` | `tool_call_id`, `tool_name`, `sanitized_args` | `{"...","type":"tool_call_start","tool_call_id":"call_1","tool_name":"search_restaurants","sanitized_args":{"city":"Bengaluru","open_only":true}}` |
-| `tool_call_result` | `tool_call_id`, `tool_name`, `latency_ms`, `sanitized_summary`, `truncated` | `{"...","type":"tool_call_result","tool_call_id":"call_1","tool_name":"search_restaurants","latency_ms":38,"sanitized_summary":{"total":4},"truncated":false}` |
+| `tool_call_result` | `tool_call_id`, `tool_name`, `latency_ms`, `sanitized_summary`, `truncated`, `structured_data?` | `{"...","type":"tool_call_result","tool_call_id":"call_1","tool_name":"search_restaurants","latency_ms":38,"sanitized_summary":{"total":4},"truncated":false,"structured_data":{"kind":"search_results","restaurants":[...]}}` *(Phase 5D.2 optional allowlisted, redacted, bounded projection strictly for `search_restaurants` and `get_menu`; `null` otherwise; zero descriptions or secrets)* |
 | `tool_call_error` | `tool_call_id`, `tool_name`, `latency_ms`, `error_code`, `message`, `retryable` | `{"...","type":"tool_call_error","tool_call_id":"c2","tool_name":"add_to_cart","latency_ms":12,"error_code":"BUDGET_EXCEEDED","message":"Cart exceeds budget","retryable":false}` |
 | `cart_updated` | `cart` (`CartSnapshot`) | `{"...","type":"cart_updated","cart":{"version":1,"is_empty":false,"restaurant_id":"R085","total":"272.00","eta_minutes":19,"items":[...]}}` |
 | `clarification_required` | `clarification` (`question`, `reason`, `candidate_ids`) | `{"...","type":"clarification_required","clarification":{"question":"Which dish would you like to set to 2?","reason":"missing_selection","candidate_ids":[]}}` |
@@ -480,3 +480,30 @@ export async function streamChatTurn(
 }
 ```
 - Render every restaurant name, dish name, description, and assistant string as **escaped plain text** (never `dangerouslySetInnerHTML`).
+
+
+## Phase 5D.2.1 Additive Contract Notes (2026-12-25)
+
+- `ToolCallErrorEvent` accepts optional `details: dict[str, Any] | None = None` (backward-compatible, redacted).
+- `SearchStructuredData` and `MenuStructuredData` include optional `summary_text?: string`.
+- `ChatMessageItem.structured_payload` (existing column, zero migration) may contain scrubbed, bounded `recommendations` (latest 4), `tool_activity` (max 10), `conversational_summary`, and `error_meta` for faithful reload restoration. Restored cards must be treated as historical and re-validated on every action; never restore expired/consumed approvals as actionable.
+- `ChatStreamRequest.display_text?: string | null` (max 500 chars, valid only when `message` is provided; included in `client_request_id` idempotency fingerprint when non-null). Stores clean customer-facing label for structured UI button actions inside the user message's `structured_payload["display_text"]` without altering authoritative `message` IDs or user-authored prompts.
+
+---
+
+## Phase 5D.3 Checkout UI & Cart Mutation Notes
+
+- `CartPanel` edits execute against `PATCH /api/cart/items/{dish_id}`, `DELETE /api/cart/items/{dish_id}`, and `POST /api/cart/items` (`{"mode": "clear"}`) — zero frontend commerce rules; every effective change bumps `Cart.version` and invalidates prior confirmations.
+- `Review order` streams `"Preview my order"` through `POST /api/chat/stream` → MCP `preview_order` → `OrderPreviewEvent` (extended with optional UI-safe `city`, `uses_city_fallback`, `effective_budget`, `remaining_budget`, `effective_diet`, `excluded_allergens`, `order_constraints`, `special_instructions`).
+- Approval buttons send `approval_action: { type: "confirm_order" | "confirm_high_value" | "reject_preview", preview_ref }` with **no** `message` and a fresh `client_request_id`.
+- Uncertain placement recovery uses read-only `GET /api/chat/checkout-status` (passing `client_request_id`, `conversation_id`, and `preview_ref`) alongside `GET /api/cart` and `GET /api/chat/sessions/{conversation_id}` — never blind retries and never `GET /api/orders` restaurant+total heuristics.
+
+---
+
+## Phase 5D.3.1 Part A & Phase 5D.4 Order Workspace Notes
+
+- `GET /api/chat/checkout-status?client_request_id=<id>&conversation_id=<uuid>&preview_ref=<uuid>` returns `CheckoutStatusResponse` (`status: "confirmed" | "high_value_required" | "not_placed" | "uncertain"`, `correlation_source`, `conversation_id`, `order`, `pending_preview`, `error_code`) correlated strictly via completed `order_placed` events or write-ahead SHA-256 `orders.confirmation_id` digest markers (zero raw confirmation IDs, approval tokens, or vault ciphertext exposed). `preview_ref` is enforced on both completed and digest recovery paths; obsolete Stage 1 `extra_approval_required` rows never resume cleared or unrelated previews.
+- `GET /api/orders` returns `OrderListResponse` (`orders`, `total`, latest-first, lazy status catch-up).
+- `GET /api/orders/{order_id}` returns `TrackOrderResult` with immutable checkout snapshots (`items`, `subtotal`, `delivery_fee`, `platform_fee`, `tax`, `total`, `delivery_address`, `preferences_snapshot`, `special_instructions`, `extra_approval_confirmed`, `estimate`, reached-only `timeline`, `can_cancel`, `is_terminal`).
+- `POST /api/orders/{order_id}/cancel` accepts optional `{"reason": "..."}` (`<= 250` chars) and returns `CancelOrderResult` (`status: "CANCELLED"`, `cancelled_at`, `refund_note: "Simulated order cancelled; no payment was charged."`).
+- `ChatMessageItem.structured_payload` may include UI-safe `placed_order` and `tracked_order` summaries (`order_id`, `status`, `restaurant_name`, optional `total`) enabling persistent **Track order** buttons across reloads.

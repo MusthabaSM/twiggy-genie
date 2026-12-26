@@ -1,7 +1,7 @@
 # Twiggy Genie — Vercel Deployment Guide
 
-**Status:** Deployment preparation complete (Phase 2C — **not deployed yet**).  
-**Last Verified:** 2026-12-24 (against official Vercel docs and local repository static checks).
+**Status:** Backend live at `https://twiggy-genie-seven-delta.vercel.app` (`main` @ `066a5a7`, schema `0002_checkout_context`); local candidate on `feature/genie-agent` (`36d05b1`, uncommitted) targets schema **`0004_chat_request_idempotency`**. **Release promotion currently held** — see Section 22 for the current ordered deployment procedure.
+**Last Verified:** 2026-12-26 (local isolated checks & disposable PG 18 rehearsal; historical Phase 2C notes below preserved for audit context).
 
 > **Important:** Nothing in this guide claims guaranteed free hosting or guaranteed uptime. Verify your Vercel plan limits and Neon compute/storage quotas directly in each provider's dashboard before committing to keep the submission online through **31 January 2027**.
 
@@ -109,10 +109,10 @@ Never commit `.env`, never paste secrets into docs/logs, and never expose backen
 | `AUTH_TOKEN_TTL_HOURS` | `72` | Preview & Prod | Opaque bearer TTL for standard accounts. |
 | `EVAL_TOKEN_TTL_HOURS` | `24` | Preview & Prod | Opaque bearer TTL for `/api/eval/token` identities. |
 | `EVAL_DEFAULT_BUDGET` | *(empty = `None`)* | Preview & Prod | Leave empty so omitted budget imposes no hidden cap. |
-| `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Preview & Prod | Per-instance limiter (`0` disables if needed during eval bursts). |
+| `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Preview & Prod | Per-instance sliding-window limiter (`M-12`: resets per serverless instance/cold start; LLM quotas use shared PostgreSQL `llm_quota_buckets`). |
 | `EVAL_TOKEN_RATE_LIMIT_PER_MINUTE` | `120` | Preview & Prod | Per-instance limiter; keep generous for automated evals. |
 | `CONFIRMATION_TTL_MINUTES` | `10` | Phase 3+ | Preview confirmation lifetime. |
-| `EXTRA_APPROVAL_THRESHOLD_INR` | `2000` | Phase 3+ | Extra approval required strictly above ₹2,000. |
+| `EXTRA_APPROVAL_THRESHOLD_INR` | `2000` | Phase 3+ | Extra approval required when `total > ₹2,000.00` (exact `Decimal`). |
 | `DELIVERY_SPEED_KMH` | `25` | Phase 2B+ | Simulated travel speed (km/h); no dispatch buffer (C + T2). |
 | `DELIVERY_ROAD_FACTOR` | `1.3` | Phase 2B+ | Haversine road-distance multiplier (`>= 1.0`); all-inclusive ₹0 fees/tax. |
 | `ORDER_STAGE_SECONDS_*` | `30/90/180/300` | Phase 4+ | `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED` intervals. |
@@ -133,27 +133,29 @@ Never commit `.env`, never paste secrets into docs/logs, and never expose backen
 
 ---
 
-## 8. Development Database Usage (Neon Dev Branch)
+## 8. Development Database Usage (Neon Dev Branch — Historical Baseline)
 
-- Used for local development, integration tests (with `TWIGGY_REVIEW_TARGET=owner-confirmed-development`), and Vercel **Preview** deployments.
-- Already migrated to **`0002_checkout_context` (head)** (upgraded from `0001_commerce` in Phase 3D) with **14 application tables**, **120 restaurants**, **3,000 dishes**, **7 allergens**, and **3,133 dish-allergen links**, plus expanded `orders` snapshot-immutability triggers.
+- *Historical Phase 3D note (2026-12-24):* dev Neon was upgraded to `0002_checkout_context` (`14` application tables, `120` restaurants, `3,000` dishes, `7` allergens, `3,133` dish-allergen links).
+- **Current local release target:** **`0004_chat_request_idempotency`** (`20` tables total after additive `0003_agent_conversations` + `0004_chat_request_idempotency`). Do **not** upgrade shared Neon until owner-authorized (Section 22).
 - Runtime uses the Neon **pooled** (`-pooler`) connection string with `sslmode=require`.
 - Migrations use the Neon **direct** (non-pooler) connection string temporarily in your local shell — never run migrations automatically inside Vercel requests.
 
 ---
 
-## 9. Production Database Preparation (Neon Default Production Branch — Manual Only)
+## 9. Production Database Preparation (Archived Phase 3 Bootstrap + Current Upgrade Reference)
+
+> **Current upgrade procedure:** Follow **Section 22** (expects **`0004_chat_request_idempotency (head)`** and full `/ready` fields). The snippet below documents the original empty-branch bootstrap (`seed_database.py` is idempotent).
 
 Do **not** run these until the owner confirms the exact intended production branch and explicitly authorizes production setup:
 
-1. **Verify the existing Neon production branch:** The owner already has a **default Neon production branch** from which the development branch was created (a new production branch does not necessarily need to be created). Inspect branch name, database name, and existing table state before running any command — never assume it is empty or overwrite existing data.
+1. **Verify the existing Neon production branch:** Inspect branch name, database name, and existing table state before running any command — never assume it is empty or overwrite existing data.
 2. In a local PowerShell session, point `DATABASE_URL` **temporarily** to the verified **direct** (non-pooler) production URL (never write it to Git or print it):
    ```powershell
    Set-Location backend
    $env:DATABASE_URL = "<paste-neon-prod-direct-url-locally>"
    try {
        .\.venv\Scripts\python.exe -B -m alembic upgrade head
-       .\.venv\Scripts\python.exe -B -m alembic current   # expect: 0002_checkout_context (head)
+       .\.venv\Scripts\python.exe -B -m alembic current   # expect: 0004_chat_request_idempotency (head)
        .\.venv\Scripts\python.exe -B -m alembic check     # expect: No new upgrade operations detected.
        .\.venv\Scripts\python.exe -B ..\scripts\seed_database.py
        .\.venv\Scripts\python.exe -B ..\scripts\seed_database.py  # idempotency check: 0 inserts
@@ -162,7 +164,7 @@ Do **not** run these until the owner confirms the exact intended production bran
    }
    ```
 3. Store the production **pooled** (`-pooler`) Neon URL in Vercel → **Production** `DATABASE_URL` only.
-4. Verify post-deploy readiness via `GET https://<prod-domain>/ready` → expects HTTP `200` with `{"status":"ready","database":"connected","catalogue":"ready"}` (confirms DB connectivity + 4 required tables + exact `120 / 3000 / 7 / 3133` counts without running DDL/DML!).
+4. Verify post-deploy readiness via `GET https://<prod-domain>/ready` → expects HTTP `200` with `{"status":"ready","database":"connected","catalogue":"ready","schema":"compatible","configuration":"ready"}` (confirms DB connectivity, required catalogue/commerce/chat tables, `0004_chat_request_idempotency`, exact `120 / 3000 / 7 / 3133` counts, and production config without exposing credentials). When DB/schema checks fail before config validation runs, `/ready` returns HTTP `503` with `"configuration": "unchecked"`.
 5. Confirm `users`, `user_profiles`, `auth_tokens`, `carts`, `orders` contain no stray test accounts before submission.
 
 ---
@@ -247,7 +249,7 @@ Run once authorized after the first Vercel deployment:
 | Cold starts | First request after idle incurs Python + Neon wake latency | Keep imports lean; set reasonable client timeouts; check Neon autosuspend setting. |
 | MCP sessions | Successive requests may hit different instances | Already mitigated: `stateless=True, json_response=True`. Keep all state in PostgreSQL. |
 | Cart / conversation state | Memory is ephemeral per instance | Persist **all** carts, confirmations, orders, chat sessions, messages, and audit logs in PostgreSQL (Phases 3–5). |
-| Order simulator | No persistent background worker daemon | Use deterministic timestamp-based progression from `placed_at` (already planned in ADR-008); add UI polling or SSE reconnect. |
+| Order simulator | No persistent background worker daemon | Implemented: deterministic timestamp-based progression from `Order.created_at` (`backend/app/services/orders.py`) with bounded, visibility-aware UI polling (`useOrderPolling.ts`). |
 | Rate limiting | In-memory limiter resets per instance/cold start | Acceptable for initial competition smoke test; consider DB-backed counters or Vercel Firewall/WAF if abuse arises. |
 | Filesystem | Read-only except ephemeral `/tmp` | Never write persistent files, logs, or SQLite DBs to disk on Vercel. |
 | Shutdown | 500 ms `SIGTERM` window | Keep lifespan cleanup minimal (`engine.dispose()` + manager exit). |
@@ -255,39 +257,28 @@ Run once authorized after the first Vercel deployment:
 
 ---
 
-## 17. Future Frontend Integration (Phase 5 — Single Public Submission Domain)
+## 17. Frontend Integration & Production Deployment Architecture (Phase 5E.1)
 
-Once `frontend/` (React + TypeScript + Vite + Tailwind) is created, choose **one** routing model:
+### Option Comparison
 
-- **Option A (Recommended): Vercel Services (Beta) in root `vercel.json`**
-  - Change Vercel project **Root Directory** to `.` (repository root).
-  - Add root `vercel.json` using the **current `services` schema** (never legacy `experimentalServices`):
-    ```json
-    {
-      "$schema": "https://openapi.vercel.sh/vercel.json",
-      "services": {
-        "frontend": { "root": "frontend/", "framework": "vite" },
-        "backend": { "root": "backend/", "entrypoint": "app/main.py" }
-      },
-      "rewrites": [
-        { "source": "/health", "destination": { "service": "backend" } },
-        { "source": "/ready", "destination": { "service": "backend" } },
-        { "source": "/mcp", "destination": { "service": "backend" } },
-        { "source": "/api/:path*", "destination": { "service": "backend" } },
-        { "source": "/(.*)", "destination": { "service": "frontend" } }
-      ]
-    }
-    ```
-  - Benefits: single public submission URL, shared `Host` header (clean `PUBLIC_BASE_URL` for `/mcp`), zero CORS complexity, atomic frontend+backend previews and rollbacks. *(Verify Services support for exact `/mcp` + SSE headers on a preview deployment before switching production!)*
-- **Option B (Fallback): Two separate Vercel projects**
-  - Backend rooted at `backend/`; Frontend rooted at `frontend/` with `frontend/vercel.json` rewriting `/api/:path*`, `/mcp`, `/health`, `/ready` to the backend URL.
-  - Check carefully that external rewrites preserve `Authorization`, HTTP methods, SSE streaming, and forward a `Host` header matching `PUBLIC_BASE_URL` (avoiding `421`).
+| Option | Topology | `/mcp` URL & Auth Impact | SSE & CORS Impact | Risk / Recommendation |
+|---|---|---|---|---|
+| **Option A (Recommended for Release)** | **Two Vercel projects:** keep existing Backend project (`Root Directory: backend/`) at `https://twiggy-genie-seven-delta.vercel.app`; add Frontend project (`Root Directory: frontend/`, `frontend/vercel.json`) calling backend directly via `VITE_API_BASE_URL` | **Zero change** — exact live `/mcp` URL, `PUBLIC_BASE_URL`, and `Authorization` bearer handling stay untouched | Direct browser-to-backend HTTPS eliminates external-rewrite header stripping and proxy SSE buffering; exact `CORS_ALLOWED_ORIGINS` (already wired in `app/main.py`) allows only the frontend origin | **Lowest risk — recommended.** Independent preview/production rollbacks; zero Beta migration risk on live project. |
+| **Option B (Vercel Services Beta)** | Root `vercel.json` with `services` (`frontend/` + `backend/`) and changing live project `Root Directory` to `.` | Same single domain, but requires migrating the live backend Vercel project onto a Beta schema | Same-origin (zero CORS), but `/mcp` exact-path + SSE headers must be re-verified on Services Beta | **Deferred** — avoid migrating the live graded `/mcp` project to Beta right before submission. |
+| **Option C (External `vercel.json` Rewrites)** | Separate Frontend project proxying `/api/*`, `/mcp`, `/health`, `/ready` via external URL rewrites | External rewrites can alter `Host` (triggering MCP `421` DNS-rebinding rejection) or drop/rewrite `Authorization` | External proxy layer adds risk of buffering SSE frames or altering streaming timeouts | **Not recommended.** |
+
+`frontend/vercel.json` implements **Option A** with strict security headers and an SPA fallback rewrite that explicitly excludes `/assets/*`, `/favicon.svg`, `/icons.svg`, `/robots.txt`, `/sitemap.xml`, `/api/*`, `/mcp*`, `/health`, and `/ready`.
+
+### Option A SPA Route Verification
+- Verified locally with `vite preview` serving the production `dist/` bundle: `/`, `/login`, `/signup`, `/onboarding`, `/profile`, `/orders`, `/orders/:orderId`, and `/c/:conversationId` resolve through the SPA fallback cleanly.
+- Verified `frontend/dist/` contains zero hardcoded app `localhost`/`127.0.0.1` URLs, zero secrets, and zero eval-only intent strings (the sole `localhost` string inside `index-*.js` is React Router's internal `new URL("http://localhost")` fallback when `window.location.origin === "null"`).
+- Main JS chunk remains strictly below Vite's `500 kB` threshold (`491.92 kB` / `154.39 kB` gzip) with lazy chunks for `ChatWorkspace`, `CheckoutSheet`, `OrdersPage`, `OrderDetailPage`, and `useOrderPolling`.
 
 ---
 
 ## 18. Availability Considerations Through 31 January 2027
 
-The organizer requires the submitted URL to remain online through **31 January 2027** (~38 days from 24 Dec 2026):
+The organizer requires the submitted URL to remain online through **31 January 2027**:
 
 - **Vercel plan limits:** Verify bandwidth, function invocation, Active CPU / Fluid Compute hours, and build minute quotas in your Vercel dashboard (free Hobby quotas are usage-capped and non-SLA).
 - **Neon limits:** Verify storage, CU-hours, active compute hours, autosuspend wake latency, and project expiration rules on your Neon plan so the production database is not paused/exhausted during organizer hidden MCP grading.
@@ -296,10 +287,84 @@ The organizer requires the submitted URL to remain online through **31 January 2
 
 ---
 
-## 19. Phase 5C / 5C.5 Streaming Chat Deployment Requirements (Not Yet Deployed)
+## 19. Complete Environment Variable Audit (Phase 5E.1 — Keys Only, Never Values)
 
-Before deploying `POST /api/chat/stream` and `GET /api/chat/sessions*` to Vercel:
-1. **Database migrations (`0003_agent_conversations` + `0004_chat_request_idempotency`):** Run `alembic upgrade head` (forward-only) on dev Neon (Preview) and prod Neon (Production) **only after** owner authorizes shared-database migrations. Both shared Neon branches currently remain at `0002_checkout_context`. Running only `0003` would break `client_request_id` idempotency requests because `0004_chat_request_idempotency` is required by `backend/app/api/chat.py`.
-2. **Backend-only environment variables:** Set **`AGENT_APPROVAL_KEY`** (valid Fernet key, Sensitive — never `VITE_*`) and **`GEMINI_API_KEY`** (Sensitive — never `VITE_*`) on Preview and Production before enabling `/api/chat/stream`. Missing `AGENT_APPROVAL_KEY` returns HTTP `503 APPROVAL_VAULT_UNCONFIGURED` to authenticated callers without blocking `/health`, `/ready`, or `/mcp`.
-3. **Optional quota overrides:** Defaults enforce `AGENT_RPM_LIMIT=12`, `AGENT_RPD_LIMIT=450` (Pacific `America/Los_Angeles` day key), `AGENT_USER_RPM_LIMIT=6`, `AGENT_TURN_DEADLINE_SECONDS=120`, and `AGENT_CLEANUP_RESERVE_SECONDS=15` (under Fluid Compute Hobby's `300s` default `maxDuration`).
-4. **Proxy/SSE headers:** Endpoint sends `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, UTF-8 (`ensure_ascii=False`), and `: keep-alive\n\n` every `15s`. Verify unbuffered streaming on a Vercel Preview deployment before switching Production.
+> Local `.env` presence: `AGENT_APPROVAL_KEY`, `DATABASE_URL`, `GEMINI_API_KEY`, `LLM_MODEL`, `LLM_PROVIDER` (`PRESENT`).
+> Local `.env.production.local` presence: `DATABASE_URL` (`PRESENT`).
+> Local `frontend/.env.local`: absent (local Vite dev uses the built-in proxy).
+
+| Variable | Req/Opt | Layer | Dev / Prod | Purpose / Default | Owner Action Before Deploy |
+|---|---|---|---|---|---|
+| `DATABASE_URL` | **Req** | Backend | Both | PostgreSQL URL normalized to `postgresql+psycopg://` (`sslmode=require` preserved on `.neon.tech`) | Confirm pooled Neon `-pooler` URL in Vercel Prod/Preview; direct URL only for migrations |
+| `AGENT_APPROVAL_KEY` | **Req** (for chat) | Backend | Both | Stable Fernet key encrypting pending approval bindings (missing → `503 APPROVAL_VAULT_UNCONFIGURED`, never crashes `/health`/`/mcp`) | **Generate & set** distinct Sensitive key on Vercel Prod & Preview (never rotate mid-approval) |
+| `GEMINI_API_KEY` | **Req** (for live LLM) | Backend | Both | Google AI Studio / Gemini key; missing fails explicitly (never falls back to `mock`) | **Set** Sensitive key on Vercel Prod & Preview |
+| `LLM_PROVIDER` | Opt | Backend | Both | Default `gemini` (`gemini` \| `mock` supported) | Confirm `gemini` on Vercel Prod (never `mock`) |
+| `LLM_MODEL` / `GEMINI_MODEL` | Opt | Backend | Both | Default `gemini-3.5-flash-lite` | Optional override; verify free-tier/paid quota |
+| `APP_ENV` | Opt | Backend | Both | Default `development` | Set `production` on Vercel Prod |
+| `PUBLIC_BASE_URL` | **Req** (Prod MCP) | Backend (`mcp_server/server.py`) | Prod | Exact backend HTTPS origin trusted by MCP DNS-rebinding protection | Keep `https://twiggy-genie-seven-delta.vercel.app` |
+| `CORS_ALLOWED_ORIGINS` | **Req** (Option A) | Backend | Both | Comma-separated or JSON list (default `localhost:5173,localhost:8000`) | **Add** exact Frontend Vercel origin (no `*`, no trailing slash) |
+| `MCP_ALLOWED_HOSTS` | Opt | Backend (`mcp_server/server.py`) | Prod | Comma-separated exact extra hostnames (no scheme/wildcards) | Leave empty unless custom domain added |
+| `VERCEL_URL` / `VERCEL_BRANCH_URL` / `VERCEL_PROJECT_PRODUCTION_URL` | Auto | Backend (`mcp_server/server.py`) | Vercel | Automatically populated by Vercel; validated & added to MCP allowlist | None (platform-managed) |
+| `MCP_PATH` | Opt | Backend | Both | Default `/mcp` (exact path, no trailing slash) | Keep `/mcp` |
+| `MCP_INTERNAL_BASE_URL` | Opt | Backend | Both | Empty → in-process `ASGITransport` mode (recommended on Vercel) | Leave empty |
+| `MCP_TIMEOUT_SECONDS` | Opt | Backend | Both | Default `20.0` | Keep default |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | Opt | Backend | Prod | Defaults `5` / `5` | Set `1` / `2` on Vercel Fluid Compute with Neon `-pooler` |
+| `DB_POOL_TIMEOUT` / `DB_POOL_RECYCLE` / `DB_POOL_PRE_PING` / `DB_CONNECT_TIMEOUT` | Opt | Backend | Both | Defaults `30` / `300` / `true` / `10` | Set `DB_POOL_RECYCLE=180` on Vercel |
+| `DELIVERY_SPEED_KMH` / `DELIVERY_ROAD_FACTOR` | Opt | Backend | Both | Defaults `25.0` / `1.3` (approved C+T2 policy) | Keep defaults |
+| `ORDER_STAGE_SECONDS_ACCEPTED` / `PREPARING` / `OUT_FOR_DELIVERY` / `DELIVERED` | Opt | Backend | Both | Defaults `30` / `90` / `180` / `300` (strictly increasing) | Keep defaults in Prod (never fast staging overrides!) |
+| `CONFIRMATION_TTL_MINUTES` | Opt | Backend | Both | Default `10` (1–60) | Keep default |
+| `EXTRA_APPROVAL_THRESHOLD_INR` | Fixed | Backend | Both | Validated strictly `2000.00` (matches DB check constraint) | Do not override |
+| `AUTH_TOKEN_TTL_HOURS` / `EVAL_TOKEN_TTL_HOURS` | Opt | Backend | Both | Defaults `72` / `24` | Keep defaults |
+| `EVAL_DEFAULT_BUDGET` | Opt | Backend | Both | Default `None` (no cap when omitted) | Leave empty |
+| `AUTH_RATE_LIMIT_PER_MINUTE` / `EVAL_TOKEN_RATE_LIMIT_PER_MINUTE` | Opt | Backend | Both | Defaults `60` / `120` | Keep defaults |
+| `LLM_TIMEOUT_SECONDS` | Opt | Backend | Both | Default `30.0` | Keep default |
+| `AGENT_TURN_DEADLINE_SECONDS` / `AGENT_CLEANUP_RESERVE_SECONDS` | Opt | Backend | Both | Defaults `120.0` / `15.0` (under Fluid Compute `300s`) | Keep defaults |
+| `AGENT_MAX_TOOL_ITERATIONS` / `AGENT_MAX_OUTPUT_TOKENS` / `AGENT_MAX_TOOL_RESULT_CHARS` | Opt | Backend | Both | Defaults `8` / `1024` / `16000` | Keep defaults |
+| `AGENT_SESSION_TTL_HOURS` / `AGENT_MAX_HISTORY_MESSAGES` | Opt | Backend | Both | Defaults `24` / `20` | Keep defaults |
+| `AGENT_RPM_LIMIT` / `AGENT_RPD_LIMIT` / `AGENT_USER_RPM_LIMIT` | Opt | Backend | Both | Defaults `12` / `450` (Pacific day key) / `6` | Raise only if paid Gemini tier is enabled |
+| `LOG_LEVEL` | Opt | Backend | Both | Default `INFO` | Keep `INFO` |
+| `DATASET_DIR` | Opt | Backend | Both | Default `data/twiggy_genie_v1` | Keep default |
+| `APP_NAME` / `APP_HOST` / `APP_PORT` | Opt | Backend | Local | Defaults `Twiggy Genie API` / `0.0.0.0` / `8000` | Local only |
+| `VITE_API_BASE_URL` | **Req** (Prod Option A) | Frontend (build-time!) | Both | Empty in local dev (Vite proxy) | **Set** `https://twiggy-genie-seven-delta.vercel.app` (no trailing slash) on Frontend Vercel project |
+| `OPENAI_*` / `ANTHROPIC_*` | Unused | Placeholder | — | Reserved in `.env.example` only; `config.py` supports `gemini` & `mock` | Leave empty |
+
+---
+
+## 20. Disposable PostgreSQL 18 Migration Rehearsal (`0002` → `0003` → `0004`)
+
+Rehearsed strictly against an isolated temporary **PostgreSQL 18** cluster (`rehearsal_upgrade` and `rehearsal_fresh`; **zero Neon access**, cluster destroyed on exit):
+
+- **Pre-upgrade state (`0002_checkout_context`):** Seeded full catalogue (`120` restaurants, `3,000` dishes, `3,133` dish-allergen links) plus synthetic `users (1)`, `user_profiles (1)`, `carts (1)`, `cart_items (1)`, `order_confirmations (1)`, `orders (1)`, `order_items (1)`, and `order_status_history (1)`.
+- **Upgrade result:** `0002_checkout_context` → **`0004_chat_request_idempotency (head)`** succeeded cleanly; second `alembic upgrade head` was idempotent; **`alembic check` reported `No new upgrade operations detected` (0 drift)**.
+- **Preservation & compatibility:** All 8 pre-existing table row counts and `orders.total` matched identically; **zero columns altered on existing `0002` tables** (`orders` columns identical); snapshot triggers `immutable_lines` and `immutable_totals` remained active; existing `0002` catalogue/order queries succeeded unchanged.
+- **Additive schema (20 tables total):** Added `chat_sessions` (4 indexes, 2 FKs), `chat_messages` (2 indexes, 1 FK), `tool_audit_logs` (2 indexes, 2 FKs), `llm_quota_buckets` (1 index, 0 FKs), and `chat_request_idempotency` (3 indexes, 2 FKs).
+- **Fresh `base` → `head` check:** Identical 20-table set and `alembic check` `0` drift in an isolated subprocess.
+- **Backward compatibility / rollback:** Live `066a5a7` backend (`0002`) remains schema-compatible after upgrading Neon to `0004` because `0003` and `0004` are purely additive. Before upgrading Neon, verify a Neon Point-in-Time Restore window or create a Neon snapshot branch; never run destructive downgrades.
+
+---
+
+## 21. Serverless & Streaming Readiness Checklist
+
+| Check | Status / Design |
+|---|---|
+| Short DB sessions / connection cleanup | `POST /api/chat/stream` authenticates in a detached short session closed before SSE begins; `SqlAlchemyConversationStore` closes every session before LLM/MCP awaits; lifespan calls `engine.dispose()`. |
+| Pool sizing | Use Neon `-pooler` URL with `DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=2`, `DB_POOL_RECYCLE=180`, `DB_POOL_PRE_PING=true`. |
+| Cancellation & leak safety | Single owning producer `asyncio.Task` inside `chat.py` guarantees `McpToolClient` LIFO cleanup and DB turn-lease release on disconnect; frontend aborts active fetches on unmount/logout. |
+| SSE buffering & timeouts | Sends `Cache-Control: no-cache, no-store, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`, and `: keep-alive\n\n` every `15s`; `120s` turn deadline + `15s` cleanup reserve fit within Fluid Compute `300s` default. |
+| Stateless MCP & auth | `stateless=True`, `json_response=True`, zero in-memory session storage; bearer tokens stored only as SHA-256 hashes in PostgreSQL; approval vault uses stateless Fernet (`AGENT_APPROVAL_KEY`). |
+| Polling load | `useOrderPolling` pauses when tab is hidden (`visibilitychange`), stops immediately on terminal (`DELIVERED`/`CANCELLED`) and fatal (`401`/`404`), and backs off on errors. |
+| Error sanitization | Production JSON errors strip tracebacks, DB URLs, raw tokens, confirmation IDs, and approval tokens; `X-Request-ID` preserved on every response including `500`. |
+
+---
+
+## 22. Ordered Production Deployment Runbook (Owner-Authorized Only — Not Executed Yet)
+
+1. **Pre-flight backup:** Create a Neon branch snapshot (or confirm PITR window) on **dev** and **prod** Neon before migrating.
+2. **Migrate Neon FIRST (forward-only, additive):** Using direct (non-pooler) URLs in process-scoped overrides, run `alembic upgrade head` (`0002` → `0004_chat_request_idempotency`) and `alembic check` on **dev** first, then **prod**. Because `0003` and `0004` are purely additive and `066a5a7`'s `/ready` check validates connectivity, required table existence, and seed counts (`120/3,000/7/3,133`) rather than pinning `alembic_version == '0002_checkout_context'`, the live `066a5a7` backend remains compatible. Do not run automated tests against prod.
+3. **Configure Backend Vercel env vars BEFORE merging:** Set `APP_ENV=production`, `LLM_PROVIDER=gemini`, `GEMINI_API_KEY`, stable `AGENT_APPROVAL_KEY` (Sensitive), `DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=2`, `DB_POOL_RECYCLE=180`, and confirm `PUBLIC_BASE_URL=https://twiggy-genie-seven-delta.vercel.app`. Doing Steps 2–3 before merge prevents Vercel Git auto-deploy from publishing code before its schema and keys exist.
+4. **Merge & release commit:** Commit verified Phase 5D–5E.1 work in logical commits (see release plan), review, and merge to `main` (do **not** deploy directly from dirty local tree).
+5. **Verify Backend deployment:** Confirm the promoted backend deployment reports `/health` `200`, `/ready` `200`, unauth `/mcp` `401`, `/mcp/` `404`, and `tools/list` returns all 8 exact typed schemas.
+6. **Create Frontend Vercel project (Option A):** `Root Directory: frontend/`, framework Vite (`frontend/vercel.json` auto-detected), set `VITE_API_BASE_URL=https://twiggy-genie-seven-delta.vercel.app` (no trailing slash), deploy, and copy the assigned `https://<frontend-domain>.vercel.app`.
+7. **Update Backend `CORS_ALLOWED_ORIGINS`:** Add `https://<frontend-domain>.vercel.app` (exact origin, no wildcard/trailing slash) and redeploy Backend.
+8. **Post-deploy smoke check:** Verify signup/login, SSE streaming without proxy buffering, direct hard refresh on `/orders` and `/profile`, cart mutation, preview, approval, simulated tracking, cancellation, and external `/mcp` client parity.
+9. **Rollback:** Instant Rollback in Vercel Deployments promotes previous healthy Frontend/Backend builds independently; `0004` stays backward-compatible with `066a5a7`.

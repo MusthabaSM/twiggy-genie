@@ -62,13 +62,13 @@ Every JSON `data` payload includes envelope fields: `conversation_id: UUID`, `tu
 | `message_start` | `state: ConversationState`, `is_new_conversation: bool` | Initialize/sync chat header & state badge |
 | `text_delta` | `text: str` | Append streamed assistant text safely (escaped plain text, no raw HTML) |
 | `tool_call_start` | `tool_call_id: str`, `tool_name: str`, `sanitized_args: dict` | Show live spinner badge in Tool Activity Panel |
-| `tool_call_result` | `tool_call_id: str`, `tool_name: str`, `latency_ms: int`, `sanitized_summary: dict`, `truncated: bool` | Update badge to success with duration & readable summary |
+| `tool_call_result` | `tool_call_id: str`, `tool_name: str`, `latency_ms: int`, `sanitized_summary: dict`, `truncated: bool`, `structured_data: dict \| None` | Update badge to success with duration & summary; optional allowlisted `search_results`/`menu_results` card data (zero descriptions/secrets) |
 | `tool_call_error` | `tool_call_id: str`, `tool_name: str`, `latency_ms: int`, `error_code: str`, `message: str`, `retryable: bool` | Update badge to error with structured MCP code |
 | `cart_updated` | `cart: CartSnapshot` (includes `order_constraints`, `version`, `eta_minutes`, `remaining_budget`, `constraint_issues`) | Update Live Cart Panel immediately after mutations/checkout |
 | `clarification_required` | `clarification: PendingClarification` (`question`, `reason`, `candidate_ids`) | Render focused clarification prompt & quick-pick candidates |
 | `order_preview` | `preview: PendingPreviewRef`, `restaurant_id`, `restaurant_name`, `items`, `subtotal`, `delivery_fee`, `platform_fee`, `tax`, `total`, `delivery_address`, `estimated_eta_minutes`, `approval_instructions` | Render itemized preview card (**no raw `confirmation_id` or `extra_approval_token`**) |
 | `approval_required` | `preview_ref: UUID`, `total: Decimal`, `expires_at: datetime`, `prompt: str` | Render explicit **Approve / Reject** controls (`total <= ₹2,000.00`) |
-| `extra_approval_required` | `preview_ref: UUID`, `total: Decimal`, `threshold: Decimal` (`2000.00`), `expires_at: datetime`, `prompt: str` | Render distinct second high-value confirmation step (`total >= ₹2,000.01`) |
+| `extra_approval_required` | `preview_ref: UUID`, `total: Decimal`, `threshold: Decimal` (`2000.00`), `expires_at: datetime`, `prompt: str` | Render distinct second high-value confirmation step (`total > ₹2,000.00`) |
 | `order_placed` | `order_id: UUID`, `status: "PLACED"`, `restaurant_name`, `total`, `estimated_eta_minutes`, `delivery_address`, `extra_approval_confirmed`, `placed_at` | Display order confirmation card & link to Order Tracker |
 | `usage` | `usage: TokenUsage`, `model_latency_ms`, `tool_latency_ms`, `tool_calls_succeeded`, `tool_calls_failed` | Record token/latency metadata (`cost_known=false` when pricing unverified) |
 | `error` | `code: str`, `message: str`, `retryable: bool` | Show actionable error banner & state-reconciliation guidance |
@@ -119,7 +119,7 @@ All restaurant names, dish names, descriptions, and `special_instructions` are r
 | `ChatPane` | `POST /api/chat/stream` (`message_start`, `text_delta`, `clarification_required`, `usage`, `error`, `done`) |
 | `ToolTracePanel` | `tool_call_start`, `tool_call_result`, `tool_call_error` (collapsible sanitized args, latency, ok/error code) |
 | `CartPanel` | `GET /api/cart` + `cart_updated` (items, quantities, `order_constraints`, total, `remaining_budget`, ETA, `version`) |
-| `ApprovalModal / Card` | `order_preview`, `approval_required` (`total <= ₹2,000.00`), `extra_approval_required` (distinct second step `>= ₹2,000.01`) |
+| `ApprovalModal / Card` | `order_preview`, `approval_required` (`total <= ₹2,000.00`), `extra_approval_required` (distinct second step `total > ₹2,000.00`) |
 | `OrderTrackerPanel` | `order_placed`, `GET /api/orders`, `GET /api/orders/{id}`, `POST /api/orders/{id}/cancel` |
 
 ---
@@ -133,3 +133,11 @@ All restaurant names, dish names, descriptions, and `special_instructions` are r
 5. `approval_action` for `₹2,000.00` places on first click; `₹2,001.00` emits `extra_approval_required` on first click and places only on second distinct click with matching `preview_ref`.
 6. Reloading `GET /api/chat/sessions/{id}` restores full sanitized conversation without raw secrets; competing concurrent turn returns `409 TURN_CONFLICT`.
 7. Incognito UI check verifies streaming chat, tool trace, live cart, dual-step modal, order timeline, and safe error recovery without full-page reloads.
+
+
+## Phase 5D.2.1 Additive Contract Update (2026-12-25)
+
+- **`ToolCallResultEvent.structured_data`:** Search and menu projections now include an optional, server-computed, ID-free `summary_text` string scoped strictly to the returned subset (never claiming global fastest/cheapest when `has_more` is true or `total` exceeds shown kitchens).
+- **`ToolCallErrorEvent.details`:** Optional `dict[str, Any] | None = None` carrying redacted, allowlisted diagnostic context (e.g., `projected_total`, `budget`, `over_by`, `attempted_quantity`, verified `preserved_quantity` / `preserved_total` on `BUDGET_EXCEEDED`). Verbatim `TextDeltaEvent` text remains unchanged for external/plain-text SSE callers.
+- **`chat_messages.structured_payload`:** Existing JSON column now persists bounded, scrubbed UI-restoration state (`recommendations` latest 4, `tool_activity` max 10, `conversational_summary`, and `error_meta`) with zero schema migrations. `agent_store._scrub_public` explicitly strips secret keys (`confirmation_id`, `extra_approval_token`, `thought_signature`, `reasoning`, `token`, `bearer`, `authorization`, `password`, `api_key`, `secret`).
+- **Phase 5D.3 `OrderPreviewEvent` extensions (optional, UI-safe):** `city?`, `uses_city_fallback?`, `effective_budget?`, `remaining_budget?`, `effective_diet?`, `excluded_allergens?`, `order_constraints?`, `special_instructions?`, persisted safely under `chat_messages.structured_payload["order_preview"]` (zero raw `confirmation_id` or `extra_approval_token`). Typed `"confirm"` replies emitting `extra_approval_required` or `order_placed` synchronize directly with `CheckoutContext`. Synthetic backend action markers (`[action:confirm_order]`, `[action:confirm_high_value]`, `[action:reject_preview]`) render friendly customer labels on reload without altering user-authored text.

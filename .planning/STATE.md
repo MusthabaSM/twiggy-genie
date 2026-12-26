@@ -1,12 +1,12 @@
 ---
 gsd_state_version: '1.0'
-status: phase_5c5_checkpointed_local
+status: phase_5e1_r3_verified_ready_for_preview
 progress:
   total_phases: 10
-  completed_phases: 7
-  total_plans: 17
-  completed_plans: 15
-  percent: 88
+  completed_phases: 8
+  total_plans: 21
+  completed_plans: 21
+  percent: 98
 ---
 
 # Project State
@@ -20,12 +20,12 @@ See: `.planning/PROJECT.md` (updated 2026-12-24)
 
 ## Current Position
 
-Phase: 5 of 7 (Genie Agent, SSE Streaming & React UI — 5A–5C.5 Locally Checkpointed)
-Plan: 4 of 6 executed (`05-01`, `05-02`, `05-03`, `05-06` locally committed; `05-04`..`05-05` pending)
-Status: Phase 5C.5 local checkpoint complete on `feature/genie-agent` (`437/437` tests, `70/70` independent, CodeRabbit `76` files `CR_EXIT=0`); not pushed/deployed
-Last activity: 2026-12-25 — Phase 5C.5 complete: `0004_chat_request_idempotency` (scenarios A–H, `attempt_token`), `_PreToolStreamGuard` + entity-scoped rating/menu/track/cancel checks, `FRONTEND_API_CONTRACT.md` audited (`AuthResponse`, `CartSnapshot`, `ApiError`), `INDEPENDENT_AGENT_REVIEW.md:7` path sanitized, CodeRabbit `13` fixed / `3` refuted (`CR_EXIT=0`), `32/32` baseline, `70/70` independent, **`437 passed, 0 failed, 0 skipped, 1 warning (410.75s)`**, Ruff clean (`113/113`), `uv lock` exit `0`, `git diff --check` exit `0`, dataset exit `0`, secret scan `75` files / `1` placeholder hit (`.env.example:14`), local commit created
+Phase: 5 of 7 (Genie Agent, SSE Streaming & React UI — 5A–5C.5 Checkpointed, 5D.1–5D.4 Verified Locally)
+Plan: 10 of 10 executed locally (`05-01`..`05-03`, `05-06` committed at `36d05b1`; `05-04A`..`05-04E` & `05-05` uncommitted local)
+Status: Phase 5E.1-R3 complete & locally verified on `feature/genie-agent` (`36d05b1`, uncommitted); controlled preview **ready**; **HOLD** production promotion pending preview smoke, live Gemini re-check & Phase 6 live evals (not committed/pushed/merged/deployed; shared Neon untouched at `0002_checkout_context`)
+Last activity: 2026-12-26 — Phase 5E.1-R3 completed from Codex handover (`596/596` backend, `2× 61/61` default parallel frontend, `CO_PW=0` cross-origin E2E, CodeRabbit #4 `9/10` fixed + `1` verified, `docs/PHASE_5E1_R3_REMEDIATION.md`)
 
-Progress: [█████████░] 88% (Phases 0–4 merged on `main` at `066a5a7`; 5A–5C.5 locally checkpointed on `feature/genie-agent`; live re-check, Neon `0003`+`0004`, Vercel & 5D–7 remaining)
+Progress: [█████████▌] 95% (Phases 0–4 merged on `main` at `066a5a7`; 5A–5C.5 checkpointed at `36d05b1`; 5D.1–5D.4 verified locally uncommitted; live re-check, Neon `0003`+`0004`, Vercel & 5E–7 remaining)
 
 ## Performance Metrics
 
@@ -61,7 +61,7 @@ Full log in `docs/DECISIONS.md`.
 
 ### Pending Todos
 
-- **Remaining Phase 5–6 work**: Live Gemini re-check on hardened Phase 5C.5 orchestrator, Phase 5D React UI, Phase 5E E2E, apply `0003_agent_conversations` + `0004_chat_request_idempotency` (`alembic upgrade head`) to Neon + set `AGENT_APPROVAL_KEY` on Vercel when authorized, and 25–40 intent live evaluations + GUI MCP client transcript (Phase 6). Production Neon (`0002_checkout_context`) and read-only Vercel HTTPS `/mcp` smoke test are **complete** (`docs/PRODUCTION_SMOKE_TEST.md`).
+- **Remaining Phase 5–6 work**: Phase 5E integrated E2E verification; live Gemini re-check on hardened orchestrator; apply `0003_agent_conversations` + `0004_chat_request_idempotency` (`alembic upgrade head`) to Neon + set `AGENT_APPROVAL_KEY` on Vercel when authorized; and 25–40 intent live evaluations + GUI MCP client transcript (Phase 6). Production Neon (`0002_checkout_context`) and read-only Vercel HTTPS `/mcp` smoke test are **complete** (`docs/PRODUCTION_SMOKE_TEST.md`).
 - **Phase 5D prerequisites**: `docs/FRONTEND_API_CONTRACT.md` (audited verbatim against Pydantic schemas incl. `AuthResponse`, `CartSnapshot`, `ApiError`, and `client_request_id` idempotency) & offline guardrails (`437/437`, `70/70` independent) are **ready**; live checkout deployment waits on live Gemini re-check + authorized Neon `0003`+`0004` + Vercel `AGENT_APPROVAL_KEY`.
 - **Public deployment remaining checks**: Production HTTPS read-only MCP smoke test passed (Phase 3E); GUI client transcript (MCP Inspector / Claude Desktop / Cursor) and mutating order E2E remain for Phase 6.
 
@@ -82,6 +82,6 @@ Full log in `docs/DECISIONS.md`.
 
 ## Session Continuity
 
-Last session: 2026-12-24
-Stopped at: Phase 5C.5 local checkpoint committed on `feature/genie-agent` (`437/437` repo tests, `70/70` independent regressions, CodeRabbit `76` files `CR_EXIT=0`, `0004_chat_request_idempotency` local only, zero live calls, Neon untouched at `0002_checkout_context`, NOT pushed/merged/deployed).
+Last session: 2026-12-26
+Stopped at: Phase 5E.1-R3 authorization & correctness remediation complete locally (Codex handover finished by Gemini; uncommitted on `feature/genie-agent` at `36d05b1`; `docs/PHASE_5E1_R3_REMEDIATION.md` written; `596/596` backend + `2× 61/61` default parallel frontend + `CO_PW=0` cross-origin E2E + `RUFF=0` + `DATASET=0` + `DIFF_CHECK=0` + `AUDIT=0`; zero live LLM calls, Neon untouched at `0002_checkout_context`, NOT committed/pushed/merged/deployed).
 Resume file: None

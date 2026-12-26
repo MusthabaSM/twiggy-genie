@@ -32,29 +32,31 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 ---
 
-## Technology Stack
+## Actual Technology Stack
 
-| Layer | Planned Technology |
+| Layer | Technology |
 |---|---|
-| Frontend | React, TypeScript, Vite, Tailwind CSS |
-| Backend | Python (managed with **`uv`**), FastAPI, Pydantic v2 |
-| Database & ORM | PostgreSQL (**Neon** proposed managed DB), SQLAlchemy 2.x, Alembic |
-| MCP Server | Official Python MCP SDK (Streamable HTTP at `/mcp`) |
-| LLM Integration | Interchangeable `LLMProvider` interface (**Gemini** initially) |
-| Streaming | Server-Sent Events (SSE) |
-| Packaging | Docker (`Dockerfile` + `docker-compose.yml` — planned in Phase 1) |
-| Quality & Workflow | GSD Core `1.24.0`, CodeRabbit CLI `0.9.9` |
+| Frontend | React 19, TypeScript (strict), Vite 6, Tailwind CSS v4, `@fontsource/*`, Lucide icons, TanStack Query, Motion (`LazyMotion`) |
+| Backend | Python 3.12 (managed with **`uv`**), FastAPI, Pydantic v2, Uvicorn |
+| Database & ORM | PostgreSQL (**Neon** managed DB; SQLite for fast isolated unit tests), SQLAlchemy 2.x, Alembic (`0001`–`0004`) |
+| MCP Server | Official Python MCP SDK (`mcp==1.30.0`, stateless Streamable HTTP at exact `/mcp`) |
+| LLM Integration | Interchangeable `LLMProvider` interface (`google-genai==2.34.0`, default **`gemini-3.5-flash-lite`**; deterministic `mock` provider for offline testing only) |
+| Security & Streaming | Argon2id (`pwdlib`), SHA-256 token & confirmation digests, Fernet approval vault (`cryptography`), UTF-8 Server-Sent Events (SSE) |
+| Testing & Evaluation | Pytest + disposable PostgreSQL 18, Vitest + React Testing Library, Playwright Chromium, `scripts.evaluations` M6 runner |
+| Hosting & Workflow | Vercel (backend live; Option A separate `frontend/` project configured via `frontend/vercel.json`), GSD Core `1.24.0`, CodeRabbit CLI `0.9.9` |
+
+*(Docker packaging is optional for local portability and not required for the Vercel deployment target.)*
 
 ---
 
 ## Current Implementation Status
 
 **Backend production:** Live & read-only `/mcp` smoke-verified at `https://twiggy-genie-seven-delta.vercel.app` (`main` at `066a5a7`, `0002_checkout_context` on dev & prod Neon; see [docs/PRODUCTION_SMOKE_TEST.md](docs/PRODUCTION_SMOKE_TEST.md)).
-**Phase 5A–5C.5 (Genie Agent, Approvals, Streaming Chat, Guardrail Remediation & Durable Idempotency):** Implemented, CodeRabbit-reviewed (`76` files, `CR_EXIT=0`), verified locally, and checkpointed locally on `feature/genie-agent` (not yet pushed, merged, or deployed). **`437/437` repo tests passed (`0` failed, `0` skipped, `1` upstream warning)**, **`70/70` independent regressions passed**, **`32/32` baseline passed**, durable `client_request_id` idempotency (`0004_chat_request_idempotency` on disposable SQLite & PG 18), pre-tool & post-tool factual stream guards, and **`23` cumulative live Gemini free-tier calls** across 5A.5/5B/5C (zero live calls in 5B.6/5C.5). Shared dev & prod Neon remain intentionally at `0002_checkout_context`. See [docs/AGENT_GUARDRAIL_REMEDIATION.md](docs/AGENT_GUARDRAIL_REMEDIATION.md), [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), and [docs/GEMINI_LIVE_VERIFICATION.md](docs/GEMINI_LIVE_VERIFICATION.md).
+**Local release candidate (`feature/genie-agent`, Phase 5A–5E.1-R3):** All core features, React 19 UI, dual-approval checkout, exact SHA-256 checkout recovery (`GET /api/chat/checkout-status`), lazy `/orders` & `/orders/:orderId` workspace, typed `RecommendationAction` card authority isolation (`M-02`), strict cancellation & delivery-address authorization (`B-02`, `B-03`, `H-02`), exact cart mutation & relative spice enforcement (`H-06`, `H-07`), expanded `/ready` schema/config checks (`B-04`), Option A Vercel frontend config (`frontend/vercel.json`), and M6 evaluation runner (`scripts/evaluations/`) are implemented and locally verified (**`596 passed, 0 failed, 8 skipped (opt-in Neon), 1 warning`** in one backend invocation incl. disposable PostgreSQL 18 + `tests/evaluations`; **`2× 61/61`** default parallel Vitest; `FMT=0 TSC=0 LINT=0 BUILD=0` at `497.21 kB` main JS / `155.58 kB` gzip; `0` npm audit vulnerabilities; `CO_PW=0` cross-origin Playwright E2E; `DATASET=0`; `DIFF_CHECK=0`; CodeRabbit #4 `CR_REV=0` across `131` files). **Shared dev & prod Neon remain intentionally at `0002_checkout_context`; live deployment of this release candidate, Neon `0003`+`0004` migration, live Gemini re-check, and Phase 6 live 25–40 intent evaluations remain pending owner authorization.** See [docs/PHASE_5E1_R3_REMEDIATION.md](docs/PHASE_5E1_R3_REMEDIATION.md), [docs/PHASE_5E1_AUDIT_REMEDIATION.md](docs/PHASE_5E1_AUDIT_REMEDIATION.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/FRONTEND_ARCHITECTURE.md](docs/FRONTEND_ARCHITECTURE.md), [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), and [docs/evaluations/README.md](docs/evaluations/README.md).
 
 ### Completed
 - Project brief ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), unchanged) & dataset audit ([docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md), 6 byte-preserved files in `data/twiggy_genie_v1/`)
-- **PostgreSQL schema (`0002_checkout_context` head on dev Neon):** **14 application tables** + `alembic_version` + expanded snapshot-protection triggers (`immutable_lines` on `order_items`, `immutable_totals` on `orders`). Idempotent seed preserved (**120 restaurants**, **3,000 dishes**, **7 allergens**, **3,133 dish-allergen links**, 0 user/order rows; see [docs/DATABASE.md](docs/DATABASE.md))
+- **PostgreSQL schema (`0002_checkout_context` head on dev/prod Neon as of 2026-12-24 Phase 3E; local release targets `0004_chat_request_idempotency`):** **14 commerce tables** (+ 5 additive chat/audit/idempotency tables locally) + `alembic_version` + expanded snapshot-protection triggers (`immutable_lines` on `order_items`, `immutable_totals` on `orders`). Idempotent seed preserved (**120 restaurants**, **3,000 dishes**, **7 allergens**, **3,133 dish-allergen links**; 0 user/order rows measured at Phase 3E bootstrap on 2026-12-24, not re-queried live; see [docs/DATABASE.md](docs/DATABASE.md))
 - **Authentication & profile APIs (Phase 2A + 2A.1 + Phase 3D lock hardening):** `POST /api/auth/signup`, `login`, `logout`, `GET`/`PATCH /api/profile` (row-locked `UserProfile FOR UPDATE` serializing allergen updates with checkout), `POST /api/eval/token` (exact `{"token": "..."}`, Argon2id, SHA-256 token digests, fresh isolated eval user per call, all 4 diets / 7 allergens / 6 cities). Verified on dev Neon PostgreSQL ([docs/AUTH_POSTGRES_VERIFICATION.md](docs/AUTH_POSTGRES_VERIFICATION.md))
 - **Remote Streamable HTTP MCP (ALL 8 OF 8 tools) & REST parity (Phases 2B–3D):**
   - Official Python MCP SDK (`mcp==1.30.0`, `stateless=True`, `json_response=True`) mounted at exact **`/mcp`** (see [docs/MCP.md](docs/MCP.md)); `/mcp/` returns intentional JSON `404` (no `307` redirect)
@@ -72,45 +74,96 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 - **Phase 5C Streaming Chat & Conversation APIs (`backend/app/api/chat.py`, `backend/app/schemas/chat.py`, [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md)):** Implemented & locally verified — `POST /api/chat/stream` (UTF-8 SSE, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, `: keep-alive` every `15s`, single owning producer task preserving `McpToolClient` LIFO cleanup, non-blocking `anyio.to_thread.run_sync` auth checked before `vault_factory`, slow-consumer frame preservation), `GET /api/chat/sessions`, `GET /api/chat/sessions/{conversation_id}`, and `GET /api/chat/sessions/{conversation_id}/messages` (paginated, zero `tool_audit`, zero ciphertexts/thought signatures). Also hardened `agent_store.py` with `America/Los_Angeles` Pacific daily quota buckets, atomic SQLite lease/approval `UPDATE`s, and `version` bump on error lease release.
 
-### Planned (Not Yet Implemented)
-- **Phase 5B.6 offline guardrail remediation complete** ([docs/AGENT_GUARDRAIL_REMEDIATION.md](docs/AGENT_GUARDRAIL_REMEDIATION.md)); **pending:** live Gemini re-check on hardened orchestrator, **Neon `0003_agent_conversations` migration & Vercel `AGENT_APPROVAL_KEY`**, **Phase 5D** React + TypeScript + Vite + Tailwind web UI, and **Phase 5E** integrated agent/UI verification
-- **Multi-turn & live guardrail agent evaluations** (initial 3-call free-tier Gemini smoke verified in Phase 5A.5; full 25–40 intent evals remain for Phase 6)
-- **Production mutating order E2E & external GUI MCP client transcript** (MCP Inspector / Claude Desktop / Cursor)
-- Live E2E eval harness (25–40 intents) & final submission package (Phase 6)
-- Optional bonus features (Hinglish first, deferred until core passes live verification)
+### Planned (Not Yet Deployed / Executed)
+- **Production promotion of `feature/genie-agent`:** Apply forward migrations `0003_agent_conversations` + `0004_chat_request_idempotency` on Neon, configure `AGENT_APPROVAL_KEY` / `GEMINI_API_KEY` / `CORS_ALLOWED_ORIGINS` on Vercel, deploy separate `frontend/` project (Option A), and run controlled preview smoke tests ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §22).
+- **Live Gemini re-check on hardened orchestrator** and **Phase 6 live 25–40 intent evaluations** (initial 3-call free-tier Gemini smoke verified in Phase 5A.5; full live M6 run pending).
+- **Production mutating order E2E & external GUI MCP client transcript** (MCP Inspector / Claude Desktop / Cursor).
+- Optional bonus features (Hinglish first, deferred until core passes live verification).
 
 ### Known Limitations
-- **Not publicly deployed yet** — Vercel project creation, env vars, and public HTTPS smoke test remain pending.
+- **Live backend vs local release candidate:** Backend `066a5a7` is live at `https://twiggy-genie-seven-delta.vercel.app` (read-only `/mcp` verified); `feature/genie-agent` release candidate awaits owner-authorized push/merge, Neon `0003`+`0004` migration, frontend deployment, and Phase 6 live evaluations.
 - **External MCP trust boundary:** The server verifies confirmation binding, expiry, cart version, and both high-value approval fields (`extra_approval_confirmed` + preview-bound `extra_approval_token`), but cannot independently attest that a human pressed "Yes" inside an arbitrary external MCP client.
-- **Single-process rate limiter:** In-memory sliding-window limiter resets per instance/cold start on serverless.
+- **Single-process auth rate limiter (`M-12`):** Auth/eval endpoints use an in-memory sliding-window limiter per serverless instance (unlike LLM quotas, which are enforced globally via PostgreSQL `llm_quota_buckets`). Multi-instance production deployments enforce auth rate limits per warm instance rather than globally.
+- **Free-tier Gemini capacity (`M-13`):** Shared DB quota caps (`12 RPM / 450 RPD / 6 user RPM`) protect against Google AI Studio free-tier `15 RPM / 500 RPD` throttling; concurrent live evaluation bursts remain constrained by provider limits.
 - **Upstream Starlette warning:** `TestClient` emits `StarletteDeprecationWarning` recommending `httpx2` (not suppressed).
 - **SQLite populated migration rebuilds:** `0002_checkout_context` uses `batch_alter_table`; empty SQLite tests and PostgreSQL in-place `ALTER TABLE` work cleanly (populated SQLite upgrades deferred).
 
 ---
 
-## Local Backend Setup & Verification (Windows PowerShell)
+## Local Backend Setup, Database Migration & Seeding (Windows PowerShell)
 
-Ensure `.env` exists at the repository root (copied from `.env.example`) with a valid PostgreSQL/Neon `DATABASE_URL`. Never commit `.env`.
+Copy `.env.example` to `.env` at the repository root and fill in your local/dev PostgreSQL `DATABASE_URL` plus (for chat) `AGENT_APPROVAL_KEY` (valid Fernet key) and `GEMINI_API_KEY`. Never commit `.env` or `.env.production.local`.
 
 ```powershell
 # 1. Install locked Python 3.12 backend dependencies
 Set-Location backend
-uv sync --python 3.12
+uv sync --python 3.12 --group dev
 
-# 2. Run the API server locally
+# 2. Apply database migrations to head (0004_chat_request_idempotency) & check parity
+uv run alembic upgrade head
+uv run alembic current
+uv run alembic check
+
+# 3. Seed the original catalogue idempotently (safe to run twice; 0 duplicates on re-run)
+uv run python -B ..\scripts\seed_database.py
+
+# 4. Run the API server locally
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
-# 3. Verify health & database readiness (in a second terminal)
+# 5. Verify health & database readiness (in a second terminal)
 Invoke-RestMethod http://127.0.0.1:8000/health
 Invoke-RestMethod http://127.0.0.1:8000/ready
 
-# 4. Run tests (dataset + config + health + database + integration) and Ruff checks from backend/
-uv run pytest -v
+# 6. Run complete backend + evaluation tests (isolated SQLite + optional disposable PG 18) and Ruff checks
+$env:DATABASE_URL="sqlite://"; $env:PYTHONPATH=".;..;../tests"; $env:TWIGGY_REVIEW_TARGET="disabled"
+uv run pytest -p no:cacheprovider ../tests -q -rs
 .\.venv\Scripts\ruff.exe check --config pyproject.toml app migrations ../scripts ../tests
 .\.venv\Scripts\ruff.exe format --check --config pyproject.toml app migrations ../scripts ../tests
 ```
 
-Root `.env` is resolved independently of the current working directory (`app.core.config.ROOT_ENV_FILE`). Standard `postgres://` and `postgresql://` URLs are normalized to `postgresql+psycopg://` (psycopg 3) while preserving SSL and query parameters (defaulting `sslmode=require` on `*.neon.tech` if omitted).
+Root `.env` is resolved independently of the current working directory (`app.core.config.ROOT_ENV_FILE`). Standard `postgres://` and `postgresql://` URLs are normalized to `postgresql+psycopg://` (psycopg 3) while preserving SSL and query parameters (defaulting `sslmode=require` on `*.neon.tech` if omitted). `APP_ENV=production` rejects `LLM_PROVIDER=mock`, missing/invalid `AGENT_APPROVAL_KEY`, missing/placeholder `GEMINI_API_KEY`, and empty or wildcard `CORS_ALLOWED_ORIGINS` on `/ready`.
+
+## Local Frontend Setup & Verification (Windows PowerShell)
+
+```powershell
+Set-Location frontend
+npm ci
+
+# Run local dev server (proxies /api, /health, /ready to http://127.0.0.1:8000 by default)
+npm run dev -- --host 127.0.0.1 --port 5173
+
+# Quality checks & production build (default parallel Vitest)
+npm run format:check
+npm run typecheck
+npm run lint
+npx vitest run
+npm run build
+```
+
+Set `VITE_DEV_API_PROXY_TARGET` (dev proxy) or `VITE_API_BASE_URL` (build-time backend HTTPS origin for Option A separate-domain deployments) via `frontend/.env.local` (see `frontend/.env.example`). Bearer tokens live strictly in tab-scoped `sessionStorage`; no passwords, confirmation IDs, approval tokens, or cached PII are stored.
+
+## Environment Variables Overview
+
+Key variables in `.env.example` (never place backend secrets in `VITE_*` variables):
+- **Core:** `APP_ENV`, `DATABASE_URL`, `PUBLIC_BASE_URL`, `CORS_ALLOWED_ORIGINS`, `MCP_PATH` (`/mcp`), `MCP_ALLOWED_HOSTS`
+- **Agent & Approval Vault:** `LLM_PROVIDER` (`gemini` default; `mock` for offline tests only), `LLM_MODEL` (`gemini-3.5-flash-lite`), `GEMINI_API_KEY`, `AGENT_APPROVAL_KEY` (stable Fernet key)
+- **Quota & Timing:** `AGENT_RPM_LIMIT` (`12`), `AGENT_RPD_LIMIT` (`450`), `AGENT_USER_RPM_LIMIT` (`6`), `AGENT_TURN_DEADLINE_SECONDS` (`120`), `CONFIRMATION_TTL_MINUTES` (`10`), `EXTRA_APPROVAL_THRESHOLD_INR` (`2000`, fixed)
+- **Catalogue & Lifecycle:** `DELIVERY_SPEED_KMH` (`25`), `DELIVERY_ROAD_FACTOR` (`1.3`), `ORDER_STAGE_SECONDS_*` (`30/90/180/300`)
+- **Frontend:** `VITE_API_BASE_URL` (empty in local dev proxy; deployed backend HTTPS origin in production build)
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §19 for the complete variable-by-variable audit.
+
+## Eight Mandatory MCP Tools (`/mcp`)
+
+Authenticated via `Authorization: Bearer <token>` using stateless Streamable HTTP (`stateless=True`, `json_response=True`) at exact path `/mcp`:
+1. `search_restaurants` — filter open/all shops by city, diet, Jain flag, allergens, budget, spice, rating, ETA
+2. `get_menu` — paginated restaurant menu with authoritative compatibility & allergen flags
+3. `add_to_cart` — `increment` / `set` / `remove` / `replace` / `clear` / `set_constraints` with atomic `Cart.version` increment
+4. `view_cart` — read-only live repricing, active order constraints, and ETA
+5. `preview_order` — validates cart and creates expiring single-use `confirmation_id` (plus distinct `extra_approval_token` when `total > ₹2,000.00`)
+6. `place_order` — atomically redeems confirmation once (`clock_timestamp()` CTE) and creates immutable order snapshot
+7. `track_order` — deterministic timestamp-driven status progression (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`)
+8. `cancel_order` — terminal `CANCELLED` transition permitted only while `PLACED` or `ACCEPTED`
 
 ---
 
@@ -176,17 +229,27 @@ Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 
 | Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Complete (merged `7712254`) |
 | Phase 3 | Commerce, Cart, Atomic Confirmation, Guardrails & Order Lifecycle (All 8 MCP Tools) | Complete (merged `066a5a7`; prod Neon migrated & read-only `/mcp` smoke-verified) |
 | Phase 4 | Order Lifecycle & All 8 MCP Tools | Delivered in Phase 3 |
-| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | **5A–5C.5 locally checkpointed** (`feature/genie-agent`, `437/437` tests, `70/70` independent, `0004` local, `23` live Gemini calls; Neon `0003`+`0004`/Vercel/5D–5E pending) |
-| Phase 6 | Live Evals (25–40 intents), External MCP Transcript, Docs & Submission | Not started |
+| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | **5A–5E.1-R3 locally verified** on `feature/genie-agent` (`596/596` backend incl. disposable PG 18 + eval tests, `2× 61/61` default parallel Vitest, `CO_PW=0` cross-origin E2E, `0` npm audit vulns, CodeRabbit #4 `CR_REV=0`); Neon `0003`+`0004`, Vercel preview/prod & live Gemini re-check pending |
+| Phase 6 | Live Evals (25–40 intents), External MCP Transcript, Docs & Submission | Evaluation runner (`scripts/evaluations/`) built & tested offline; live run pending |
 | Phase 7 | Bonus Features (Hinglish priority) | Deferred |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for exit gates, risks, and early smoke test details.
 
 ---
 
-## Evaluation Status
+## Evaluation Status & Commands (M6)
 
-**Live LLM evaluations not yet executed.** Local backend, all 8 `/mcp` tools, guardrails, and PostgreSQL concurrency tests are verified; no public deployment, Genie agent, frontend, or live 25–40 intent LLM runs exist yet. See [docs/SCORECARD.md](docs/SCORECARD.md) for current rubric states (no final competition score inferred).
+**Live competition evaluations have NOT been executed yet.** The offline evaluator (`scripts/evaluations/`) is built and tested against pinned dataset hashes and synthetic/local HTTP traffic ([docs/evaluations/README.md](docs/evaluations/README.md)). Dry runs, unit tests, and mock-provider runs are **not** live M6 scores.
+
+```powershell
+# From repository root (no credentials, DB, or LLM calls needed)
+$Python = '.\backend\.venv\Scripts\python.exe'
+& $Python -B -X utf8 -m scripts.evaluations                       # dry-run hash + 40-scenario validation
+& $Python -B -X utf8 -m scripts.evaluations --mode offline --run rehearsal-01
+& $Python -B -X utf8 -m pytest -p no:cacheprovider -q --tb=short tests/evaluations
+```
+
+See [docs/evaluations/README.md](docs/evaluations/README.md) for the future owner-authorized `--mode live --confirm-live` command, pacing, resume, pricing assumptions, and sanitized reporting rules. See [docs/SCORECARD.md](docs/SCORECARD.md) for current rubric states (no final competition score inferred).
 
 Once Phase 6 runs, this section will record reproducible live end-to-end metrics across ≥25 (target 40) intents:
 - Task success rate (with denominator)

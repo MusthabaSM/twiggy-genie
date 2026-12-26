@@ -74,7 +74,7 @@ Every event inherits `BaseAgentEvent` (`conversation_id`, `turn_id`, `seq >= 0`,
 | `clarification_required` | `clarification: PendingClarification` | One focused question + candidate IDs |
 | `order_preview` | `preview: PendingPreviewRef`, `restaurant_*`, `items`, `subtotal`, `delivery_fee`, `platform_fee`, `tax`, `total`, `delivery_address`, `estimated_eta_minutes`, `approval_instructions` | Excludes raw `confirmation_id` & `extra_approval_token` |
 | `approval_required` | `preview_ref`, `total`, `expires_at`, `prompt` | Standard approval (`<= ₹2,000.00`) |
-| `extra_approval_required` | `preview_ref`, `total`, `threshold` (`2000.00`), `expires_at`, `prompt` | Distinct second approval (`>= ₹2,000.01`) |
+| `extra_approval_required` | `preview_ref`, `total`, `threshold` (`2000.00`), `expires_at`, `prompt` | Distinct second approval (`total > ₹2,000.00`) |
 | `order_placed` | `order_id`, `status` (`PLACED`), `restaurant_name`, `total`, `estimated_eta_minutes`, `delivery_address`, `extra_approval_confirmed`, `placed_at` | Emitted only after `place_order` succeeds |
 | `usage` | `usage: TokenUsage`, `model_latency_ms`, `tool_latency_ms`, `tool_calls_succeeded`, `tool_calls_failed` | `cost_usd=None`, `cost_known=False` unless verified pricing exists |
 | `error` | `code`, `message`, `retryable` | Sanitized turn-level error |

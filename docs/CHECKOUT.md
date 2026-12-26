@@ -136,3 +136,57 @@ place_order(
 - Public Vercel deployment, external MCP Inspector transcript, React UI, Genie LLM agent, and Phase 6 live evaluations (25–40 intents) remain pending.
 - `0002_checkout_context` is applied to **development Neon only** (production untouched).
 - SQLite populated-table migration rebuilds with `PRAGMA foreign_keys=ON` are deferred (documented from CodeRabbit Phase 3D; PostgreSQL alters tables in place).
+
+---
+
+## Phase 5D.3 UI Checkout Preview & Deterministic Approval Sync
+
+- **`OrderPreviewEvent` (backward-compatible optional UI-safe fields):** `city`, `uses_city_fallback`, `effective_budget`, `remaining_budget`, `effective_diet`, `excluded_allergens`, `order_constraints`, and `special_instructions` — zero `confirmation_id`, `extra_approval_token`, or vault ciphertext exposed. `ApprovalGate.build_preview_events()` now emits customer-facing `approval_instructions` without internal MCP parameter names and persists the sanitized `order_preview` snapshot in `chat_messages.structured_payload`.
+- **Stage 1 freshness guard:** `ApprovalGate.evaluate_and_execute()` checks `live_cart.get("is_open") is False` (`CLOSED_RESTAURANT`) and `live_cart.get("compatible_with_profile") is False` (`constraint_issues[0]` / `CART_MODIFIED`) before advancing even Stage 1 of a high-value approval (`> ₹2,000.00`).
+- **Frontend state transitions (`CheckoutContext.tsx` + `CheckoutSheet.tsx`):**
+  - Exact integer-paise boundary (`parseMoneyToPaise` / `compareMoneyExact`): `₹2,000.00` uses standard `confirm_order`; `₹2,000.01+` requires `confirm_order` → `extra_approval_required` (`stage: 'high_value'`, **0 orders**) → distinct `confirm_high_value` after a `650 ms` stage-entry guard and single-click check (`event.detail <= 1`).
+  - Live countdown ticks against server `expires_at` (never extended client-side) and pauses local expiry during active `isSubmitting`.
+  - Uncertain outcome (`REQUEST_OUTCOME_UNCERTAIN`, `PLACE_ORDER_AMBIGUOUS`, `STREAM_INTERRUPTED`, `STREAM_TIMEOUT`, `STREAM_IDLE_TIMEOUT`, `STREAM_TOO_LARGE`, `INVALID_STREAM_RESPONSE`, `NETWORK_ERROR`) pauses repeated placement and runs read-only reconciliation (`GET /api/cart`, `GET /api/orders`, `GET /api/chat/sessions/{id}`) using nullable baseline IDs and strict restaurant + exact-total matching (zero blind retry; non-final Stage 1 resumes cleanly when session confirms `high_value`).
+  - Local verification (zero live LLM calls, zero Neon access): `448/448` isolated backend (`6/6` `test_checkout_phase5d3.py`), `14/14` Playwright screenshots (`7` viewports, `ordersAfterStage1: 0`, `ordersAfterStage2: 1`).
+
+---
+
+## Phase 5D.3.1 Remediation, MCP Architecture Verification & Recovery Evidence
+
+### 1. Actual Execution Path for Cart & Order Operations
+
+| Surface | Endpoint / Tool | Authoritative Service | Guardrails & Approval Invalidation |
+|---|---|---|---|
+| Genie NL / Recommendations | `POST /api/chat/stream` → `/mcp` (`add_to_cart`, `preview_order`, `place_order`, `view_cart`, etc.) | `app.services.cart.add_to_cart`, `checkout.{preview_order,place_order}` | Full MCP Streamable HTTP path; `enforce_effective_constraints` persists conversation caps into `carts.constraint_*`. |
+| UI Cart `+` / `−` / Qty `0` | `PATCH /api/cart/items/{dish_id}` | `app.services.cart.add_to_cart` (`mode="set"`) | Identical domain function (zero duplicate business logic); preserves `carts.constraint_*`, enforces diet, allergens, budget, ETA, `is_open`, single-restaurant, and bumps `Cart.version` atomically. |
+| UI Cart Trash / Remove | `DELETE /api/cart/items/{dish_id}` | `app.services.cart.add_to_cart` (`mode="remove"`) | Allows repairing incompatible carts, preserves `carts.constraint_*` while non-empty, resets when empty, and bumps `Cart.version` (invalidating old confirmations). |
+| UI Two-Step Clear Cart | `POST /api/cart/items` (`mode="clear"`) | `app.services.cart.add_to_cart` (`mode="clear"`) | Clears lines, unbinds restaurant, resets `carts.constraint_*`, and bumps `Cart.version` (invalidating old confirmations). |
+
+### 2. Resolved Defects in Phase 5D.3.1
+
+- **Persisted stale `ui_error_meta`:** Replaced single `ui_error_meta` in `backend/app/agent/orchestrator.py` with per-tool `ui_errors_by_tool` (popping on `res.ok`, persisting `error_meta` for backward compatibility plus `unresolved_errors` for multiple independent failures) and updated `ChatWorkspace.tsx` to clear only the matching resolved tool both live and on reload while retaining full `tool_activity` history.
+- **Customer-facing budget wording:** Added `requested_budget` to `ExtractedConstraints` / `merge_constraints` (`backend/app/agent/constraints.py`) and `_attach_budget_language` (`orchestrator.py`) + allowlisted fields in `_scrub_error_details`. `errorPresentation.ts` now renders `"exceeding your request to stay under ₹300"` only when authoritative `requested_budget` + `budget_strict_under=true` match the binding cap, `"your ₹300 budget limit"` for inclusive caps, and `"your active budget of ₹299.99"` when metadata is absent (never blindly adds 1 paise; exact `budget: "299.99"` remains in `Technical details`).
+- **Direct reload `conversationId` race (caught by Phase 5D.3.1 tests):** `CheckoutContext.tsx` previously initialized `activeUserIdRef` to `null`, so a child `ChatWorkspace` effect setting `conversationId` on direct `/c/:conversationId` load was immediately cleared by the parent `CheckoutProvider` mount effect. Initialized `activeUserIdRef` from `currentUserId`.
+- **Uncertain-outcome correlation (superseded & hardened in Part A — see below):** Earlier Phase 5D.3.1 fallback matched `candidates.length === 1` on `(restaurant_id, exact total)` as an interim safeguard. Part A replaced that heuristic with exact zero-migration server-side cryptographic correlation via `GET /api/chat/checkout-status`.
+
+### 3. Abort & Concurrency Evidence
+
+- SSE disconnects cancel the owning producer task with `anyio.CancelScope(shield=True)` in `backend/app/api/chat.py`, closing `McpToolClient` and releasing the DB turn lease cleanly.
+- Overlapping turns on the same session are rejected with `409 TURN_CONFLICT` via DB turn leases; duplicate `client_request_id` submissions hit `chat_request_idempotency` (`409 REQUEST_IN_PROGRESS` / `REQUEST_OUTCOME_UNCERTAIN`). No schema changes were required.
+- Controlled network failure Scenarios **A–E** (pre-commit failure, post-commit dropped response, interrupted SSE after `order_placed`, simulated restart during uncertain recovery, concurrent unrelated order) are covered in `tests/test_phase5d31_remediation.py` and `frontend/src/tests/phase5d31Remediation.test.tsx`.
+
+---
+
+## Final Checkout Hardening (Part A — Exact Zero-Migration Order Correlation)
+
+- **Removed heuristic matching:** `CheckoutContext.tsx` no longer attributes orders by `(restaurant_id, exact total)` or `candidates.length === 1` on `GET /api/orders`.
+- **Write-ahead correlation digest:** `ApprovalGate.evaluate_and_execute()` invokes `on_before_place_order(conversation_id, preview_ref, compute_confirmation_correlation_digest(confirmation_id))` immediately before calling MCP `place_order`, storing an irreversible SHA-256 digest (`twiggy-order-corr:<uuid>`) plus `preview_ref` and `conversation_id` inside `chat_request_idempotency.response_events_json` (with `wrote_mutation = True`). `finalize_request_id()` preserves the internal marker for `preview_ref` enforcement even on completion, while `claim_request_id()` strips it from SSE replays.
+- **Read-only correlation endpoint:** `GET /api/chat/checkout-status?client_request_id=<id>&conversation_id=<uuid>&preview_ref=<uuid>` resolves strictly by:
+  1. Completed `order_placed` event verified against owned `orders.id`, OR
+  2. Constant-time SHA-256 digest comparison (`hmac.compare_digest`) against owned `orders.confirmation_id` (`UNIQUE`), OR
+  3. Safe pre-write `not_placed` status (`failed_safe` / error event), OR
+  4. `uncertain` (`correlation_source: "none"`, `order: null`) — never guesses.
+  - Obsolete Stage 1 `extra_approval_required` events never resume cleared or mismatched previews.
+  - Never exposes raw `confirmation_id`, `extra_approval_token`, or vault ciphertext.
+- **Mobile & feedback hardening:** `lastCartActivity` clears automatically on `order_placed` and external cart emptying; `Drawer` supports docked non-overlapping footers (`bodyClassName`); Stage 2 high-value mobile sheets surface dietary/allergen disclosures above the fold at `360×800` and `390×844`; held `Enter`/`Space` keys require a fresh key release across Stage 1 → Stage 2; distinct button `key`s prevent React reusing a clicked confirm node as `Check latest status`.
+- **Verification:** `tests/test_checkout_correlation.py` (**`3/3` passed**, covering all 10 correlation scenarios incl. unrelated identical order, identical dish/qty, concurrent browser sessions, cross-conversation, multiple identical orders, post-commit drop, pre-commit drop, restart recovery, replay stripping, missing evidence & cross-user isolation); Part A Playwright mobile check verified `allergenVisibleWithoutScroll: true`, `footerOverlapAfterScroll: false`, `overflowX: false`, `activityAfterCheckout: false`.
