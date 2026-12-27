@@ -3,6 +3,7 @@ import { Clock, Compass, Flame, Leaf } from 'lucide-react';
 import { TwiggyLogoMark } from '../../components/brand/TwiggyBrand';
 import { DietaryBadge } from '../../components/ui/Display';
 import { formatInr, getFirstName, getTimeGreeting } from '../../lib/formatting';
+import { DiscoveryPanel } from '../bonus/DiscoveryPanel';
 import { ALLERGEN_OPTIONS, type ProfileResponse } from '../../types/api';
 
 const allergenMap = new Map(ALLERGEN_OPTIONS.map((a) => [a.value, a.label]));
@@ -40,9 +41,11 @@ const QUICK_STARTS = [
 
 export function WelcomeWorkspace({
   profile,
+  token,
   onSelectSuggestion,
 }: {
   profile: ProfileResponse | null;
+  token?: string | null;
   onSelectSuggestion: (prompt: string) => void;
 }) {
   const greeting = getTimeGreeting();
@@ -68,7 +71,8 @@ export function WelcomeWorkspace({
         </h1>
 
         <p className="mt-2 max-w-[46ch] text-[14px] leading-relaxed text-ink-secondary sm:mt-2.5 sm:text-[15px]">
-          Tell Genie your craving, spice level, or delivery window in plain English.
+          Tell Genie your craving, spice level, or delivery window. Try voice input or discover
+          meals in English, Hinglish or Tanglish.
         </p>
 
         {profile && (
@@ -123,6 +127,9 @@ export function WelcomeWorkspace({
           </m.button>
         ))}
       </div>
+      {profile && token && (
+        <DiscoveryPanel key={profile.user_id} token={token} userId={profile.user_id} />
+      )}
     </div>
   );
 }

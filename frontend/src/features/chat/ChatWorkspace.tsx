@@ -9,6 +9,8 @@ import {
   RefreshCw,
   ShieldCheck,
   X,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { ErrorPresentationCard } from '../../components/feedback/ErrorPresentationCard';
 import { useToast } from '../../components/feedback/ToastProvider';
@@ -30,6 +32,9 @@ import type {
   RecommendationAction,
   ToolStructuredData,
 } from '../../types/api';
+import { VoiceInput } from '../bonus/VoiceInput';
+import { speechLocales, type SpeechLocale } from '../bonus/speech';
+import { useReadAloud } from '../bonus/useReadAloud';
 import { useAuth } from '../auth/AuthContext';
 import { useCart } from '../cart/CartContext';
 import { useCheckout } from '../checkout/CheckoutContext';
@@ -354,6 +359,7 @@ export function ChatWorkspace({
   const outletCtx = useOutletContext<OutletContextValue | undefined>();
   const queryClient = useQueryClient();
   const { token, profile } = useAuth();
+  const [speechLocale, setSpeechLocale] = useState<SpeechLocale>('en-IN');
   const { cart, applyCartSnapshot, refreshCart, lastCartActivity, dismissCartActivity } = useCart();
   const {
     pendingPreview,
@@ -1391,6 +1397,13 @@ export function ChatWorkspace({
     });
   };
 
+  const speechScope = JSON.stringify([profile?.user_id, routeConversationId, resetSignal]);
+  const playback = useReadAloud(speechScope, speechLocale);
+  const voiceDisabled = !routeConversationReady || isStreaming;
+  const latestDraft = useRef(composerValue);
+  useEffect(() => {
+    latestDraft.current = composerValue;
+  }, [composerValue]);
   const showWelcome = messages.length === 0 && !loadingSession && !sessionError;
   const hasActiveCart = Boolean(cart && !cart.is_empty && cart.items.length > 0);
 
@@ -1456,7 +1469,11 @@ export function ChatWorkspace({
         )}
 
         {showWelcome && (
-          <WelcomeWorkspace profile={profile} onSelectSuggestion={handleSelectSuggestion} />
+          <WelcomeWorkspace
+            profile={profile}
+            token={token}
+            onSelectSuggestion={handleSelectSuggestion}
+          />
         )}
 
         {!loadingSession && !sessionError && messages.length > 0 && (
@@ -1545,7 +1562,31 @@ export function ChatWorkspace({
                 >
                   <TwiggyLogoMark size={28} className="mt-0.5 shrink-0" />
                   <div className="min-w-0 flex-1">
-                    <p className="mb-1 text-[12.5px] font-semibold text-ink">Genie</p>
+                    <div className="mb-1 flex min-h-8 items-center gap-2">
+                      <p className="text-[12.5px] font-semibold text-ink">Genie</p>
+                      {playback.available &&
+                        msg.role === 'assistant' &&
+                        (msg.status === 'done' || msg.isHistorical) &&
+                        summaryText?.trim() &&
+                        !hideProseForError && (
+                          <button
+                            type="button"
+                            onClick={() => playback.read(msg.id, summaryText)}
+                            aria-label={
+                              playback.speaking === msg.id
+                                ? 'Stop reading response'
+                                : 'Read response aloud'
+                            }
+                            className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-subtle hover:text-ink"
+                          >
+                            {playback.speaking === msg.id ? (
+                              <VolumeX size={16} aria-hidden="true" />
+                            ) : (
+                              <Volume2 size={16} aria-hidden="true" />
+                            )}
+                          </button>
+                        )}
+                    </div>
 
                     {msg.tools && msg.tools.length > 0 && (
                       <ToolActivityDisclosure
@@ -1769,6 +1810,45 @@ export function ChatWorkspace({
           onChange={onComposerChange}
           onSubmit={() => void sendMessage(composerValue)}
           onStop={handleStop}
+          voiceControls={
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
+              <VoiceInput
+                key={JSON.stringify([speechScope, speechLocale, voiceDisabled])}
+                scope={speechScope}
+                locale={speechLocale}
+                disabled={voiceDisabled}
+                onStart={playback.stop}
+                onTranscript={(transcript) => {
+                  const current = latestDraft.current;
+                  const combined = current ? current.trimEnd() + ' ' + transcript : transcript;
+                  latestDraft.current = combined;
+                  onComposerChange(combined);
+                }}
+              />
+              <label className="flex items-center gap-1.5 text-xs text-ink-secondary">
+                Speech language
+                <select
+                  value={speechLocale}
+                  onChange={(event) => {
+                    playback.stop();
+                    setSpeechLocale(event.target.value as SpeechLocale);
+                  }}
+                  className="min-h-9 rounded-lg border border-border bg-surface px-1.5 text-ink"
+                >
+                  {speechLocales.map(([locale, label]) => (
+                    <option key={locale} value={locale}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {playback.error && (
+                <p role="status" className="w-full text-xs text-ink-muted">
+                  {playback.error}
+                </p>
+              )}
+            </div>
+          }
         />
       </div>
     </div>
