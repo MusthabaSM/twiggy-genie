@@ -125,6 +125,7 @@ class ExtractedConstraints:
     quantity: int | None = None
     explicit_reset_spice: bool = False
     explicit_budget_change: bool = False
+    explicit_reset_budget: bool = False
     diet_clarification: str | None = None
     conflicts: list[str] = field(default_factory=list)
 
@@ -273,6 +274,17 @@ def extract_constraints(text: str) -> ExtractedConstraints:
             out.budget_strict_under = False
             if re.search(r"\b(?:actually|budget\s+is)\b", low):
                 out.explicit_budget_change = True
+
+    # Explicit removal of a temporary budget filter (never match negated/kept clauses
+    # or messages that simultaneously specify a numeric budget).
+    if (
+        out.budget is None
+        and not strict_m
+        and not update_budget_m
+        and not incl_m
+        and has_explicit_budget_reset(low)
+    ):
+        out.explicit_reset_budget = True
 
     # Delivery deadline (ETA) extraction.
     eta_within = re.search(
@@ -437,6 +449,16 @@ def merge_constraints(
             req = delta.requested_budget if delta.requested_budget is not None else delta.budget
             merged["requested_budget"] = _money_str(req)
             merged["budget_strict_under"] = delta.budget_strict_under
+    elif delta.explicit_reset_budget:
+        # Clear temporary budget override, restoring saved profile budget when present.
+        if profile_budget is not None:
+            merged["budget"] = _money_str(profile_budget)
+            merged["requested_budget"] = _money_str(profile_budget)
+            merged["budget_strict_under"] = False
+        else:
+            merged.pop("budget", None)
+            merged.pop("requested_budget", None)
+            merged.pop("budget_strict_under", None)
     elif profile_budget is not None and "budget" not in merged:
         merged["budget"] = _money_str(profile_budget)
         merged["requested_budget"] = _money_str(profile_budget)
@@ -539,19 +561,18 @@ def enforce_effective_constraints(
         out["exclude_allergens"] = model_allergens
 
     # Budget: smallest valid cap wins (model can never invent a higher budget).
+    # Drop non-numeric model placeholders (e.g., "none", "unlimited") so Pydantic never 422s.
+    raw_model_budget = out.get("budget")
+    model_cap = _parse_decimal_safe(str(raw_model_budget)) if raw_model_budget is not None else None
+    if raw_model_budget is not None and model_cap is None:
+        out.pop("budget", None)
     cap_source = user_budget if (allow_constraint_change and user_budget is not None) else None
     if cap_source is not None:
-        model_cap = (
-            _parse_decimal_safe(str(out["budget"])) if out.get("budget") is not None else None
-        )
         effective = min(cap_source, model_cap) if model_cap is not None else cap_source
         out["budget"] = _money_str(effective)
     elif active.get("budget") is not None:
         active_cap = _parse_decimal_safe(str(active["budget"]))
         if active_cap is not None:
-            model_cap = (
-                _parse_decimal_safe(str(out["budget"])) if out.get("budget") is not None else None
-            )
             effective = min(active_cap, model_cap) if model_cap is not None else active_cap
             out["budget"] = _money_str(effective)
 
@@ -993,6 +1014,51 @@ _PREVIEW_PHRASE_RE = re.compile(
 )
 
 
+_BUDGET_RESET_RE = re.compile(
+    r"\b(?:"
+    r"no\s+(?:budget|price|cost|spending)(?:\s+(?:limit|cap|filter|restriction))?|"
+    r"without\s+(?:a\s+|any\s+)?(?:budget|price|cost|spending)(?:\s+(?:limit|cap|filter))?|"
+    r"any\s+(?:price|budget|cost)|"
+    r"(?:unlimited|unrestricted)\s+(?:budget|price)|"
+    r"(?:remove|clear|drop|reset|forget|ignore|lift|waive)\s+"
+    r"(?:the\s+|my\s+|that\s+|this\s+|any\s+|temporary\s+)?"
+    r"(?:budget|price|cost|spending)(?:\s+(?:limit|cap|filter|restriction))?"
+    r")\b",
+    re.IGNORECASE,
+)
+_BUDGET_RESET_GUARD_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|never|keep|retain|preserve)\s+"
+    r"(?:(?:remove|clear|drop|reset|forget|ignore|lift|waive|the|my|that|this|any)\s+)*"
+    r"(?:budget|price|cost|spending)\b",
+    re.IGNORECASE,
+)
+
+
+def has_explicit_budget_reset(text: str) -> bool:
+    """Return True only for affirmative requests removing a temporary budget/price limit."""
+    low = normalize_for_intent(text).lower()
+    if not low or _BUDGET_RESET_GUARD_RE.search(low):
+        return False
+    return bool(_BUDGET_RESET_RE.search(low))
+
+
+def is_ambiguous_budget_relaxation(text: str, *, has_active_budget: bool) -> bool:
+    """Detect phrases like 'give all spicy foods' while a temporary budget filter is active."""
+    if not has_active_budget:
+        return False
+    low = normalize_for_intent(text).lower()
+    if has_explicit_budget_reset(low):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:(?:give|show|list|find)(?:\s+me)?\s+all|"
+            r"all\s+(?:the\s+)?(?:spicy|mild|veg|vegetarian|jain|eggetarian|non[\s-]*veg|"
+            r"options?|dishes?|foods?|items?|restaurants?))\b",
+            low,
+        )
+    )
+
+
 def classify_turn_permissions(text: str) -> TurnPermissions:
     """Default-deny write authorization: a model proposal alone never authorizes a mutation."""
     cleaned = normalize_for_intent(text)
@@ -1012,6 +1078,14 @@ def classify_turn_permissions(text: str) -> TurnPermissions:
         for c in clauses:
             if _CLAUSE_NEGATION_RE.search(c):
                 continue
+            # Never let "remove budget limit" authorize a cart mutation!
+            if has_explicit_budget_reset(c):
+                c_without_budget = _BUDGET_RESET_RE.sub(" ", c).strip()
+                if not c_without_budget:
+                    continue
+                if not _CART_MUTATION_CLAUSE_RE.search(c_without_budget):
+                    continue
+                c = c_without_budget
             if _CONSTRAINT_CHANGE_CLAUSE_RE.search(c):
                 allow_constraints = True
                 allow_cart = True
@@ -1024,7 +1098,11 @@ def classify_turn_permissions(text: str) -> TurnPermissions:
         r"\b(?:don'?t|do\s+not)\s+preview\b", cleaned, re.IGNORECASE
     )
     allow_cancel = is_cancellation_authorized(cleaned)
-    is_search_only = is_search_only_intent(cleaned) and not allow_cart and not allow_cancel
+    is_search_only = (
+        (is_search_only_intent(cleaned) or has_explicit_budget_reset(cleaned))
+        and not allow_cart
+        and not allow_cancel
+    )
     return TurnPermissions(
         allow_cart_mutation=allow_cart,
         allow_constraint_change=allow_constraints,

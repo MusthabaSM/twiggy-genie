@@ -34,6 +34,7 @@ from app.agent.constraints import (
     enforce_effective_constraints,
     extract_constraints,
     extract_explicit_delivery_address,
+    is_ambiguous_budget_relaxation,
     is_ambiguous_cancel_mention,
     is_cancel_order_intent,
     is_cart_view_intent,
@@ -1985,8 +1986,79 @@ class GenieOrchestrator:
                     return
 
                 # Step C: Merge extracted NL constraints & detect hard conflicts immediately.
+                prev_budget_str = (
+                    str(constraints["budget"]) if constraints.get("budget") is not None else None
+                )
+                budget_reset_note = ""
                 delta = extract_constraints(cleaned_message)
+                if (
+                    prev_budget_str is not None
+                    and delta.budget is None
+                    and not delta.explicit_reset_budget
+                    and is_ambiguous_budget_relaxation(cleaned_message, has_active_budget=True)
+                ):
+                    if profile_budget is not None and Decimal(prev_budget_str) == profile_budget:
+                        question = (
+                            f"Your saved ₹{prev_budget_str} profile budget is still active. "
+                            "Would you like to keep it, or update it in Preferences?"
+                        )
+                    else:
+                        profile_clause = (
+                            f" (restoring your saved ₹{profile_budget:.2f} profile budget)"
+                            if profile_budget is not None
+                            else ""
+                        )
+                        question = (
+                            f"Your ₹{prev_budget_str} budget filter is still active. "
+                            f"Would you like me to keep it, remove the temporary budget limit"
+                            f"{profile_clause}, or set a new amount?"
+                        )
+                    clar = PendingClarification(question=question, reason="other")
+                    pending_clarification = clar.model_dump(mode="json")
+                    state = "AWAITING_CLARIFICATION"
+                    yield ClarificationRequiredEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        clarification=clar,
+                    )
+                    yield TextDeltaEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        text=question,
+                    )
+                    await save_turn(question)
+                    yield DoneEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        state=state,
+                        total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                        tool_calls_count=tool_calls_ok + tool_calls_fail,
+                    )
+                    return
+
                 constraints = merge_constraints(constraints, delta, profile_budget=profile_budget)
+                if delta.explicit_reset_budget:
+                    if (
+                        profile_budget is not None
+                        and prev_budget_str is not None
+                        and Decimal(prev_budget_str) != profile_budget
+                    ):
+                        budget_reset_note = (
+                            f"I cleared your temporary ₹{prev_budget_str} budget filter and "
+                            f"restored your saved ₹{profile_budget:.2f} profile budget. "
+                        )
+                    elif profile_budget is not None:
+                        budget_reset_note = (
+                            f"Your saved ₹{profile_budget:.2f} profile budget still applies — "
+                            "update it in Preferences if you'd like to raise or remove it. "
+                        )
+                    elif prev_budget_str is not None:
+                        budget_reset_note = (
+                            f"I removed your temporary ₹{prev_budget_str} budget filter. "
+                        )
                 if delta.diet_clarification:
                     clar = PendingClarification(
                         question=delta.diet_clarification,
@@ -4336,6 +4408,8 @@ class GenieOrchestrator:
                                 effective_budget=result.get("effective_budget"),
                                 allergen_note=alg_note,
                             )
+                        if budget_reset_note:
+                            empty_msg = budget_reset_note + empty_msg
                         separator = "\n\n" if final_text else ""
                         yield TextDeltaEvent(
                             conversation_id=snapshot.id,
@@ -4364,10 +4438,14 @@ class GenieOrchestrator:
                                 "still match your active filters."
                             )
                         verification_note = (
-                            (conversational_summary if retained_options else "") or ""
-                        ) + alg_note
-                        if alg_note:
-                            conversational_summary = (conversational_summary or "") + alg_note
+                            budget_reset_note
+                            + ((conversational_summary if retained_options else "") or "")
+                            + alg_note
+                        )
+                        if budget_reset_note or alg_note:
+                            conversational_summary = (
+                                budget_reset_note + (conversational_summary or "") + alg_note
+                            )
                         factual_block = render_options_deterministically(last_options)
                         if not final_text or verification_note:
                             prefix = f"{verification_note.strip()}\n\n" if verification_note else ""
