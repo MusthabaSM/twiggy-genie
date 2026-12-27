@@ -63,3 +63,21 @@ A separate compatibility commit updates `backend/app/db/session.py`:
 - Shared group ordering uses REST (`/api/groups/*`); existing 8 MCP tools and Phase 6B evaluation scripts remain unchanged.
 - `node_modules` junction created temporarily for verification inside `C:\Users\lenovo\twiggy-genie-integration\frontend` was removed automatically after tests.
 - No push, merge into `main`, production deploy, Neon write, or live Gemini call occurred in Phase 7D.
+
+## Phase 7E — Isolated QA Preview Verification (2026-12-27)
+
+- **Pre-`0005` backup branch:** `backup-qa-0004-20261227` (`br-super-rice-biybtqsv`, `--no-compute`, parent `qa-preview` `br-shy-cloud-biq6nsd0`, project `cold-rice-29438774`).
+- **Neon `qa-preview` migration:** `0004_chat_request_idempotency` → **`0005_group_ordering`** (verified `shared_orders`, `shared_order_members`, `shared_order_lines` created; exact catalogue counts `120 / 3,000 / 7 / 3,133` preserved).
+- **Isolated Vercel Previews (`94d6265`, zero production impact):**
+  - Backend Preview: `dpl_CEDJRSAaj6ZxzyVYajTsMitQvtLt` → `https://twiggy-genie-av3ob1gal-musthafa-sm-s-projects.vercel.app` (`/ready` `200`, `database: connected`, `catalogue: ready`, `schema: compatible`, `configuration: ready`).
+  - Frontend Preview: `dpl_5mtDqjk2BYWqGGrCY9XUqRb8XKAP` → `https://twiggy-genie-2b2bomq2c-musthafa-sm-s-projects.vercel.app` (`VITE_API_BASE_URL` baked to backend Preview).
+- **Fail-closed pre-`0005` guard (`94d6265`):** `require_group_ordering_schema` in `backend/app/api/group_order.py` blocks all `/api/groups/*` endpoints with HTTP `503 GROUP_ORDERING_UNAVAILABLE` whenever `alembic_version != {"0005_group_ordering"}` or any group table is missing (`2/2` regression tests in `tests/test_health.py`).
+- **Zero-Gemini QA smoke against Neon `qa-preview` (`0005`, `LLM_PROVIDER=mock`, `0` model calls):**
+  - `GET /ready` → `200` (`schema: compatible`, `catalogue: ready`)
+  - Time-based IST suggestions (`POST /api/discovery {"craving": null}`) → `period=dinner`, `total_rests=8`
+  - Hinglish (`"2 veg dosa dikhao, ₹400 se kam, peanuts ke bina"`) → `200`, `total=1`
+  - Tanglish (`"2 veg dosa kaattu, ₹400 kulla, peanuts illama"`) → `200`, `total=1`
+  - Group ordering (2 isolated users: host Bengaluru + guest Mumbai no-peanut): create (`201`) → join (`200`) → menu (`200`) → guest selection (`200`) → anonymous privacy check (`contributions=2`, `total=629.00`, no `email`/`address`) → finalize import (`200`, `cart_items=2`, `cart_total=629.00`)
+  - Existing checkout flow: `POST /api/orders/preview` (`200`) → `POST /api/orders/place` (`201`/`200`) → `GET /api/orders/{id}` (`200`) → `POST /api/orders/{id}/cancel` (`200`, `status=CANCELLED`)
+- **Voice UI:** Automated Vitest verified (`bonusExperience.test.tsx`); physical microphone / OS voice hardware remains untested in headless verification.
+- **Strict boundaries observed:** Production (`main` @ `a026d47`) untouched; `task-6178` undisturbed; zero additional live Gemini calls; zero `deliveryvoice` access; no paid resources.
