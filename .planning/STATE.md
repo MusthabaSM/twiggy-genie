@@ -1,12 +1,12 @@
 ---
 gsd_state_version: '1.0'
-status: phase_5e2c_production_live_ready_for_phase_6_eval
+status: phase_8_live_production_release_complete
 progress:
   total_phases: 10
-  completed_phases: 9
-  total_plans: 21
-  completed_plans: 21
-  percent: 99
+  completed_phases: 10
+  total_plans: 22
+  completed_plans: 22
+  percent: 100
 ---
 
 # Project State
@@ -16,16 +16,16 @@ progress:
 See: `.planning/PROJECT.md` (updated 2026-12-24)
 
 **Core value:** Deterministic server-side enforcement of auth, diet, allergen, budget, confirmation, and approval guardrails across one `/mcp` contract used by both external clients and Genie.
-**Current focus:** Full stack **live in production** (`main` @ `01f1fae`): backend `https://twiggy-genie-seven-delta.vercel.app` (`bom1`, `/mcp`), frontend `https://twiggy-genie-web-snowy.vercel.app`, Neon `development` & `production` at `0004_chat_request_idempotency`. Ready for Phase 6 live M6 evaluation & final competition submission.
+**Current focus:** **RELEASE COMPLETE (`main` @ `213da71`, Neon `0005_group_ordering`)**: backend `https://twiggy-genie-seven-delta.vercel.app` (`bom1`, `/mcp`), frontend `https://twiggy-genie-web-snowy.vercel.app`. Phase 6B live eval (`a026d47`): `34/40 (85.0%)`, `0/40` violations. Phase 7A–7F bonus features live. Ready for competition submission.
 
 ## Current Position
 
-Phase: 6 of 7 (Live Production Evaluation & Submission Readiness)
-Plan: Phase 5E.2-A/B/C complete and merged to `main` @ `01f1fae`
-Status: **LIVE IN PRODUCTION** — `S5_MCP_EXIT=0` (zero bypass, `8/8` MCP tools, guardrails, isolation, ₹2,000 dual-token approval), public incognito browser `S5_PW_EXIT=0` (signup → onboarding → `/profile` reload → logout/login → real Gemini SSE chat → `Add` → live cart sync → checkout preview → `Confirm order · ₹272` → `/orders/:id` reload → mobile `390×844`). Only Phase 6 live M6 evaluation, GUI MCP transcript, and submission remain.
-Last activity: 2026-12-27 — Phase 5E.2-C conditional production rollout complete (Neon backups + `dev`/`prod` `0002 → 0004`, Vercel prod env separation, FF merge `01f1fae`, `twiggy-genie` + `twiggy-genie-web` live, public acceptance verified)
+Phase: 8 of 8 (Production Release & Submission Readiness — Complete)
+Plan: Phases 0–8 complete and live on `main` @ `213da71`
+Status: **LIVE & VERIFIED** — Public zero-bypass HTTPS verification passed (`STAGE4_API_MCP=PASS`, external MCP Inspector CLI `8/8` tools, IST dinner suggestions, Hinglish/Tanglish, 2-user group order `629.00`, checkout + cancel, Neon `0005_group_ordering`). Remaining action: owner submits competition form before 27 Dec 2026, 11:59 PM IST.
+Last activity: 2026-12-27 — Phase 8 final production rollout, Neon `0004 → 0005` migration (`development` & `production`), Phase 6B `40/40` evaluation docs, and Phase 7F targeted verification (`phase7f-verify-6`).
 
-Progress: [█████████▉] 99% (Phases 0–5 live in production; Phase 6 live M6 evaluation & submission remaining)
+Progress: [██████████] 100% (Phases 0–8 complete; ready for manual competition submission)
 
 ## Performance Metrics
 

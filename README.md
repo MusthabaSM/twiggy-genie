@@ -49,10 +49,27 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 ---
 
+## Live Production URLs (Public, Zero Auth Bypass)
+
+| Service | Live URL |
+|---|---|
+| Web Application | `https://twiggy-genie-web-snowy.vercel.app` |
+| Backend REST API | `https://twiggy-genie-seven-delta.vercel.app` (`/health`, `/ready`) |
+| Remote Streamable HTTP MCP | `https://twiggy-genie-seven-delta.vercel.app/mcp` (`8/8` typed tools; `/mcp/` returns JSON `404`) |
+| GitHub Repository | `https://github.com/MusthabaSM/twiggy-genie` |
+
+---
+
 ## Current Implementation Status
 
-**Backend production:** Live & read-only `/mcp` smoke-verified at `https://twiggy-genie-seven-delta.vercel.app` (`main` at `066a5a7`, `0002_checkout_context` on dev & prod Neon; see [docs/PRODUCTION_SMOKE_TEST.md](docs/PRODUCTION_SMOKE_TEST.md)).
-**Local release candidate (`feature/genie-agent`, Phase 5A–5E.1-R3):** All core features, React 19 UI, dual-approval checkout, exact SHA-256 checkout recovery (`GET /api/chat/checkout-status`), lazy `/orders` & `/orders/:orderId` workspace, typed `RecommendationAction` card authority isolation (`M-02`), strict cancellation & delivery-address authorization (`B-02`, `B-03`, `H-02`), exact cart mutation & relative spice enforcement (`H-06`, `H-07`), expanded `/ready` schema/config checks (`B-04`), Option A Vercel frontend config (`frontend/vercel.json`), and M6 evaluation runner (`scripts/evaluations/`) are implemented and locally verified (**`596 passed, 0 failed, 8 skipped (opt-in Neon), 1 warning`** in one backend invocation incl. disposable PostgreSQL 18 + `tests/evaluations`; **`2× 61/61`** default parallel Vitest; `FMT=0 TSC=0 LINT=0 BUILD=0` at `497.21 kB` main JS / `155.58 kB` gzip; `0` npm audit vulnerabilities; `CO_PW=0` cross-origin Playwright E2E; `DATASET=0`; `DIFF_CHECK=0`; CodeRabbit #4 `CR_REV=0` across `131` files). **Shared dev & prod Neon remain intentionally at `0002_checkout_context`; live deployment of this release candidate, Neon `0003`+`0004` migration, live Gemini re-check, and Phase 6 live 25–40 intent evaluations remain pending owner authorization.** See [docs/PHASE_5E1_R3_REMEDIATION.md](docs/PHASE_5E1_R3_REMEDIATION.md), [docs/PHASE_5E1_AUDIT_REMEDIATION.md](docs/PHASE_5E1_AUDIT_REMEDIATION.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/FRONTEND_ARCHITECTURE.md](docs/FRONTEND_ARCHITECTURE.md), [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), and [docs/evaluations/README.md](docs/evaluations/README.md).
+**LIVE IN PRODUCTION (`main` @ `213da71`, Neon PostgreSQL `0005_group_ordering`):** All mandatory competition features, React 19 UI, dual-approval checkout, exact SHA-256 checkout recovery (`GET /api/chat/checkout-status`), lazy `/orders` & `/orders/:orderId` tracking/cancellation, typed `RecommendationAction` card isolation, strict cancellation & delivery-address authorization, Phase 6B agent/UI remediations (`quantity`, `cuisine`, vague-request clarification, selection prompts, `Review order` disabled mid-stream), Phase 7A–7C bonus features (voice controls, Hinglish/Tanglish discovery, IST meal-period suggestions, authenticated 2-user shared group ordering), backward-compatible `0004`/`0005` readiness with fail-closed pre-`0005` `/api/groups/*` `503` guard, and Phase 7F named-dish/allergen/quantity hardening are **deployed and publicly verified**.
+
+- **Evaluated revisions (kept strictly separate):**
+  - Baseline `phase6b-live-baseline-40` (`2151f66`): **`19/40 (47.5%)`** task success, **`6`** `quantity` violations, `2.275` avg tool calls, `$0.2149` / `₹19.95` paid-tier-equiv. (`35/40` LLM-calling scenarios; `$0.00` billed on free tier).
+  - Post-fix `phase6b-live-rerun-40` (`a026d47`): **`34/40 (85.0%)`** task success (`+37.5 pp`), **`0/40 (0.0%)`** constraint violations, `1.675` avg tool calls, `35.9s` mean / `34.6s` median / `52.7s` P95 latency, `$0.1613` / `₹14.97` paid-tier-equiv. (`34/40` LLM-calling scenarios; `$0.00` billed on free tier).
+  - Targeted `phase7f-verify-6` (`213da71`, `IDs 5, 15, 19, 20, 29, 34` only — not blended into `34/40`): **`0` failed, `0` violations**, `1.33` avg tool calls; all `6` scored `indeterminate` due to `scorer.py:400` expecting `no (?:safe |exact |matching )?options` rather than `"no open options"`.
+- **External MCP verification:** Verified via both `@modelcontextprotocol/inspector` CLI (`8/8` exact tools, `search_restaurants` returning `['D1815', 'D2114', 'D2421', 'D0618']`) and official Python MCP SDK (`STAGE4_API_MCP=PASS`, all `8/8` tools + guardrails + checkout + cancel).
+- **See also:** [docs/PHASE_7D_INTEGRATION.md](docs/PHASE_7D_INTEGRATION.md), [docs/BONUS_EXPERIENCE.md](docs/BONUS_EXPERIENCE.md), [docs/GROUP_ORDERING.md](docs/GROUP_ORDERING.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/MCP.md](docs/MCP.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/ORDERS.md](docs/ORDERS.md), and [docs/evaluations/README.md](docs/evaluations/README.md).
 
 ### Completed
 - Project brief ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), unchanged) & dataset audit ([docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md), 6 byte-preserved files in `data/twiggy_genie_v1/`)
@@ -74,19 +91,18 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 - **Phase 5C Streaming Chat & Conversation APIs (`backend/app/api/chat.py`, `backend/app/schemas/chat.py`, [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md)):** Implemented & locally verified — `POST /api/chat/stream` (UTF-8 SSE, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, `: keep-alive` every `15s`, single owning producer task preserving `McpToolClient` LIFO cleanup, non-blocking `anyio.to_thread.run_sync` auth checked before `vault_factory`, slow-consumer frame preservation), `GET /api/chat/sessions`, `GET /api/chat/sessions/{conversation_id}`, and `GET /api/chat/sessions/{conversation_id}/messages` (paginated, zero `tool_audit`, zero ciphertexts/thought signatures). Also hardened `agent_store.py` with `America/Los_Angeles` Pacific daily quota buckets, atomic SQLite lease/approval `UPDATE`s, and `version` bump on error lease release.
 
-### Planned (Not Yet Deployed / Executed)
-- **Production promotion of `feature/genie-agent`:** Apply forward migrations `0003_agent_conversations` + `0004_chat_request_idempotency` on Neon, configure `AGENT_APPROVAL_KEY` / `GEMINI_API_KEY` / `CORS_ALLOWED_ORIGINS` on Vercel, deploy separate `frontend/` project (Option A), and run controlled preview smoke tests ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §22).
-- **Live Gemini re-check on hardened orchestrator** and **Phase 6 live 25–40 intent evaluations** (initial 3-call free-tier Gemini smoke verified in Phase 5A.5; full live M6 run pending).
-- **Production mutating order E2E & external GUI MCP client transcript** (MCP Inspector / Claude Desktop / Cursor).
-- Optional bonus features (Hinglish first, deferred until core passes live verification).
+### Bonus Features Live (`213da71`, `0005_group_ordering`)
+- **Voice ordering & read-aloud** (`frontend/src/features/bonus/`): Web Speech API dictation (`en-IN`, `hi-IN`, `ta-IN`) into an editable draft plus assistant read-aloud toggle (automated Vitest verified; hardware microphone/OS voices vary by browser).
+- **Hinglish & Tanglish discovery + IST meal-period suggestions** (`POST /api/discovery`): deterministic Roman-script parsing via existing MCP `search_restaurants` (`period=dinner`, `hi=1`, `ta=1` verified live on production).
+- **Authenticated shared group ordering** (`/groups`, `/api/groups/*`): 256-bit fragment invitations (hashed server-side), anonymous slot projections (zero PII shared), 24-hour TTL, max 12 guests, atomic cart import (`contributions=2`, `total=629.00` verified live across isolated host/guest accounts).
 
 ### Known Limitations
-- **Live backend vs local release candidate:** Backend `066a5a7` is live at `https://twiggy-genie-seven-delta.vercel.app` (read-only `/mcp` verified); `feature/genie-agent` release candidate awaits owner-authorized push/merge, Neon `0003`+`0004` migration, frontend deployment, and Phase 6 live evaluations.
+- **Evaluator wording & dataset gaps:** `phase6b-live-rerun-40` (`a026d47`) had `0` constraint violations across `40/40` intents; `IDs 15 & 29` (`chicken biryani` in Delhi/Pune) have **zero** matching dishes in `data/twiggy_genie_v1/`, and `scorer.py:400` does not match `"no open options"` in its refusal regex (`IDs 05, 20, 34` and Phase 7F `phase7f-verify-6`).
+- **Hardware voice input:** Dictation/TTS are automated-test verified in Vitest; physical microphone and OS speech voices depend on browser/device permissions.
 - **External MCP trust boundary:** The server verifies confirmation binding, expiry, cart version, and both high-value approval fields (`extra_approval_confirmed` + preview-bound `extra_approval_token`), but cannot independently attest that a human pressed "Yes" inside an arbitrary external MCP client.
-- **Single-process auth rate limiter (`M-12`):** Auth/eval endpoints use an in-memory sliding-window limiter per serverless instance (unlike LLM quotas, which are enforced globally via PostgreSQL `llm_quota_buckets`). Multi-instance production deployments enforce auth rate limits per warm instance rather than globally.
-- **Free-tier Gemini capacity (`M-13`):** Shared DB quota caps (`12 RPM / 450 RPD / 6 user RPM`) protect against Google AI Studio free-tier `15 RPM / 500 RPD` throttling; concurrent live evaluation bursts remain constrained by provider limits.
+- **Single-process auth rate limiter (`M-12`):** Auth/eval endpoints use an in-memory sliding-window limiter per serverless instance (unlike LLM quotas, which are enforced globally via PostgreSQL `llm_quota_buckets`).
+- **Free-tier Gemini capacity (`M-13`):** Shared DB quota caps (`12 RPM / 450 RPD / 6 user RPM`) protect against Google AI Studio free-tier `15 RPM / 500 RPD` throttling; `phase6b-live-rerun-40` ran at `--pace 50` with `0` rate limits.
 - **Upstream Starlette warning:** `TestClient` emits `StarletteDeprecationWarning` recommending `httpx2` (not suppressed).
-- **SQLite populated migration rebuilds:** `0002_checkout_context` uses `batch_alter_table`; empty SQLite tests and PostgreSQL in-place `ALTER TABLE` work cleanly (populated SQLite upgrades deferred).
 
 ---
 
@@ -229,35 +245,30 @@ Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 
 | Phase 2 | Auth, `/api/eval/token`, Remote `/mcp` Vertical Slice & Early Smoke Test | Complete (merged `7712254`) |
 | Phase 3 | Commerce, Cart, Atomic Confirmation, Guardrails & Order Lifecycle (All 8 MCP Tools) | Complete (merged `066a5a7`; prod Neon migrated & read-only `/mcp` smoke-verified) |
 | Phase 4 | Order Lifecycle & All 8 MCP Tools | Delivered in Phase 3 |
-| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | **5A–5E.1-R3 locally verified** on `feature/genie-agent` (`596/596` backend incl. disposable PG 18 + eval tests, `2× 61/61` default parallel Vitest, `CO_PW=0` cross-origin E2E, `0` npm audit vulns, CodeRabbit #4 `CR_REV=0`); Neon `0003`+`0004`, Vercel preview/prod & live Gemini re-check pending |
-| Phase 6 | Live Evals (25–40 intents), External MCP Transcript, Docs & Submission | Evaluation runner (`scripts/evaluations/`) built & tested offline; live run pending |
-| Phase 7 | Bonus Features (Hinglish priority) | Deferred |
+| Phase 5 | Genie Agent (Gemini), SSE Streaming & React UI | **Complete & live in production** |
+| Phase 6 | Live Evals (40/40 intents), External MCP Transcript & Remediation | **Complete** (`19/40 → 34/40`, `0` violations, Inspector CLI + SDK verified) |
+| Phase 7 | Bonus Features (Voice, Hinglish, Tanglish, Meal Suggestions, Group Ordering) | **Complete & live in production** (`213da71`, Neon `0005_group_ordering`) |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for exit gates, risks, and early smoke test details.
 
 ---
 
-## Evaluation Status & Commands (M6)
+## Evaluation Status & Results (M6 — Live Production Verified)
 
-**Live competition evaluations have NOT been executed yet.** The offline evaluator (`scripts/evaluations/`) is built and tested against pinned dataset hashes and synthetic/local HTTP traffic ([docs/evaluations/README.md](docs/evaluations/README.md)). Dry runs, unit tests, and mock-provider runs are **not** live M6 scores.
+All live runs executed through `scripts/evaluations/` with pinned dataset SHA-256 hashes, unmodified `scorer.py`, and `--pace 50–55` against `https://twiggy-genie-seven-delta.vercel.app` (`gemini-3.5-flash-lite`, Google AI Studio Free Tier — **`$0.00` billed**). Paid-tier-equivalent cost estimates use verified public rates (`$0.30 / 1M` input, `$2.50 / 1M` output, `₹92.85 / USD`, verified 2026-12-27).
 
-```powershell
-# From repository root (no credentials, DB, or LLM calls needed)
-$Python = '.\backend\.venv\Scripts\python.exe'
-& $Python -B -X utf8 -m scripts.evaluations                       # dry-run hash + 40-scenario validation
-& $Python -B -X utf8 -m scripts.evaluations --mode offline --run rehearsal-01
-& $Python -B -X utf8 -m pytest -p no:cacheprovider -q --tb=short tests/evaluations
-```
+| Metric | Baseline (`2151f66`, `phase6b-live-baseline-40`) | Post-fix (`a026d47`, `phase6b-live-rerun-40`) |
+|---|---|---|
+| **Task success rate** | `19/40 (47.5%)` (`9` failed, `12` indet.) | **`34/40 (85.0%)`** (`2` failed, `4` indet.) |
+| **Constraint violations** | `6/40 (15.0%)` (all `quantity`) | **`0/40 (0.0%)`** |
+| **Mean tool attempts** | `2.275` (`91` total, `0` incomplete) | **`1.675`** (`67` total, `0` incomplete) |
+| **End-to-end latency (mean / p50 / p95 / max)** | `40.3s / 35.4s / 60.1s / 75.7s` | **`35.9s / 34.6s / 52.7s / 59.6s`** |
+| **Turn latency (mean / p50 / p95)** | `29.4s / 24.8s / 50.3s` | **`25.3s / 24.1s / 40.0s`** |
+| **Estimated cost (paid-tier equiv.) · billed** | `$0.2149` / `₹19.95` (`35/40` LLM calls; `5` deterministic) · `$0.00` | **`$0.1613` / `₹14.97`** (`34/40` LLM calls; `6` deterministic) · `$0.00` |
 
-See [docs/evaluations/README.md](docs/evaluations/README.md) for the future owner-authorized `--mode live --confirm-live` command, pacing, resume, pricing assumptions, and sanitized reporting rules. See [docs/SCORECARD.md](docs/SCORECARD.md) for current rubric states (no final competition score inferred).
-
-Once Phase 6 runs, this section will record reproducible live end-to-end metrics across ≥25 (target 40) intents:
-- Task success rate (with denominator)
-- Constraint violations
-- Average tool calls (succeeded vs failed)
-- Latency (succeeded vs failed)
-- Cost (model ID, pricing assumptions, marked `unknown` if unavailable)
-- External MCP client transcript & one genuine failure/fix/regression record
+- **Separate targeted Phase 7F verification (`213da71`, `phase7f-verify-6`, `IDs 5, 15, 19, 20, 29, 34`):** `0` failed, `0` constraint violations, `1.33` avg tool calls (all `6` `indeterminate` strictly because `scorer.py:400` expects `no (?:safe |exact |matching )?options` instead of `"no open options"`). Not blended into `a026d47`'s `34/40` score.
+- **External MCP client verification:** `@modelcontextprotocol/inspector` CLI (`8/8` tools, `search_restaurants` `['D1815', 'D2114', 'D2421', 'D0618']`) + official Python MCP SDK (`STAGE4_API_MCP=PASS`).
+- **Genuine failure/fix walkthrough:** See [docs/SCORECARD.md](docs/SCORECARD.md) (Phase 6B `quantity` + `dessert` silent broadening fix, plus Phase 3B.3 PostgreSQL lock-wait expiry TOCTOU fix).
 
 ---
 

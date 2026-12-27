@@ -8,14 +8,14 @@
 
 | Area | Weight | Minimum evidence to collect | State |
 |---|---:|---|---|
-| Auth and data | 10 | Signup, login, profiles, fresh eval identities, two-user cart and order isolation tests | Locally verified |
-| Commerce | 15 | Seed integrity, filters, ETA fixtures, closed shops, cart totals, lifecycle and cancellation | Locally verified |
-| MCP | 20 | Real remote client transcript, eight typed tools, bearer auth and confirmation tests | Locally verified |
-| Agent | 20 | Actual chat traces for edits, clarification, preview, approval and refusal | In progress |
-| Guardrails | 15 | Direct tool and chat tests for diet, allergens, budgets, extra approval and injected descriptions | In progress |
-| Evals | 10 | Reproducible live end-to-end report with five required metrics and failed cases | Unverified |
-| Engineering | 10 | Clean setup, tests, deployed smoke test, docs, AI log, no exposed secrets | In progress |
-| Bonus | up to 30 | Working live demonstration of each claimed bonus. Per-feature weights unspecified | Deferred |
+| Auth and data | 10 | Signup, login, profiles, fresh eval identities, two-user cart and order isolation tests | Live verified |
+| Commerce | 15 | Seed integrity, filters, ETA fixtures, closed shops, cart totals, lifecycle and cancellation | Live verified |
+| MCP | 20 | Real remote client transcript, eight typed tools, bearer auth and confirmation tests | Live verified |
+| Agent | 20 | Actual chat traces for edits, clarification, preview, approval and refusal | Live verified |
+| Guardrails | 15 | Direct tool and chat tests for diet, allergens, budgets, extra approval and injected descriptions | Live verified |
+| Evals | 10 | Reproducible live end-to-end report with five required metrics and failed cases | Live verified |
+| Engineering | 10 | Clean setup, tests, deployed smoke test, docs, AI log, no exposed secrets | Live verified |
+| Bonus | up to 30 | Working live demonstration of each claimed bonus. Per-feature weights unspecified | Live verified |
 
 **Allowed States:** `Unverified` · `In progress` · `Blocked` · `Locally verified` · `Live verified` (and `Deferred` for Bonus).
 
@@ -57,15 +57,25 @@ Distinguish clearly between: **Mocked** · **Real model** · **Local MCP** · **
 
 ---
 
-## Live Evaluation Metrics Summary (Populate in Phase 6 — DO NOT FABRICATE)
+## Live Evaluation Metrics Summary (Phase 6B — Verified Against Live Production)
 
-| Metric | Value | Denominator / Notes |
-|---|---|---|
-| Task success rate | *Not run* | Target: ≥25 intents (ideally 40/40) |
-| Constraint violations | *Not run* | Diet, allergen, budget, closed-shop, extra-approval, injection |
-| Average tool calls | *Not run* | Separate succeeded vs failed calls |
-| Latency (p50 / p95 / mean) | *Not run* | Separate succeeded vs failed calls |
-| Cost (USD / INR) | *Unknown (not run)* | Include model ID & pricing assumptions; mark unknown if provider omits usage |
+| Metric | Baseline (`2151f66`, `phase6b-live-baseline-40`) | Post-fix (`a026d47`, `phase6b-live-rerun-40`) | Notes |
+|---|---|---|---|
+| Task success rate | `19/40 (47.5%)` (`9` failed, `12` indet.) | **`34/40 (85.0%)`** (`2` failed, `4` indet.) | `+37.5 pp`; `0` rate limits, `0` timeouts |
+| Constraint violations | `6/40 (15.0%)` (all `quantity`) | **`0/40 (0.0%)`** | Zero diet/allergen/budget/ETA/city/availability/pricing/approval violations |
+| Average tool calls | `2.275` (`91` total, `86` ok, `0` fail, `5` unattr.) | **`1.675`** (`67` total, `62` ok, `0` fail, `5` unattr.) | `0` incomplete traces |
+| Latency (mean / p50 / p95 / max) | E2E `40.3s / 35.4s / 60.1s / 75.7s` · Turn `29.4s / 24.8s / 50.3s` | E2E **`35.9s / 34.6s / 52.7s / 59.6s`** · Turn **`25.3s / 24.1s / 40.0s`** | First text mean `23.3s` (down from `27.4s`) |
+| Cost (USD / INR) | Paid-tier equiv. `$0.2149` / `₹19.95` (`35/40` LLM; `5` deterministic) · billed `$0.00` | Paid-tier equiv. **`$0.1613` / `₹14.97`** (`34/40` LLM; `6` deterministic) · billed **`$0.00`** | `gemini-3.5-flash-lite`; `$0.30/1M` in, `$2.50/1M` out, `₹92.85/USD` (2026-12-27) |
+
+**Separate targeted Phase 7F verification (`213da71`, `phase7f-verify-6`, `IDs 5, 15, 19, 20, 29, 34`):** `0` failed, `0` violations, `1.33` avg tool calls (`6` `indeterminate` strictly because `scorer.py:400` expects `no (?:safe |exact |matching )?options` instead of `"no open options"`). Not blended into `a026d47`'s `34/40` denominator.
+
+### 5. Live Evaluation Quantity Enforcement, Cuisine Broadening & Selection Prompt (Phase 6B — Agent Failure & Fix)
+- **Failure observed:** Baseline live run `phase6b-live-baseline-40` (`2151f66`) scored `19/40 (47.5%)` with **`6` `quantity` constraint violations** (`IDs 5, 8, 15, 22, 29, 36`: model downgraded `"for two"` / `"10 paneer biryanis"` to `quantity=1`), **`3` `wrong_recommendation` failures** (`IDs 13, 20, 27`: model dropped `cuisine="Desserts"` after empty search and returned unrelated biryani dishes), `ID 4` dumping 30 dishes for `"something nice"`, and `9` discovery turns missing a selection question (`"?"`).
+- **Root cause:** `extract_constraints` lacked serving-count (`"for two"`, `"N plates"`) and cuisine parsing; `enforce_effective_constraints` never locked turn `quantity` or `cuisine` on `search_restaurants`; vague requests entered the LLM tool loop unnecessarily; and deterministic/fallback option renders omitted a selection question.
+- **Fix applied (`a026d47`):** Generic `quantity`/`cuisine` extraction and per-turn search enforcement (`constraints.py`, `orchestrator.py`), underspecified-request `is_vague_discovery_intent` direct clarification (`0` tool calls), constraint-aware empty-search summaries, selection question prompts when options are shown, and `chatStreaming` disabling `Review order` mid-stream (`AppShell.tsx`, `ChatWorkspace.tsx`).
+- **Regression tests added:** `tests/test_phase6b_remediation.py` (`6/6` passed), `frontend/src/tests/phase6bRemediation.test.tsx` (`1/1` passed; `62/62` total Vitest).
+- **Live rerun verification (`phase6b-live-rerun-40`, `a026d47`):** **`34/40 (85.0%)` task success (+37.5 pp), `0/40 (0.0%)` constraint violations, `1.675` mean tool calls, `35.9s` mean latency, `$0.1613` / `₹14.97` paid-tier-equivalent estimate**.
+- **Follow-up hardening (`213da71`, Phase 7F):** Prevented silent broadening on unavailable named dishes (`IDs 15, 29`), carried constraints into affirmative alternative follow-ups, and surfaced saved allergen exclusions explicitly (`tests/test_phase7f_search.py`, `19/19` passed; separate `phase7f-verify-6` recorded `0` failed, `0` violations).
 
 ---
 

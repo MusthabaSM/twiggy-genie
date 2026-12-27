@@ -6,7 +6,10 @@ that starts its own short-lived loopback Uvicorn server with seeded temporary SQ
 scripted provider. It runs real local MCP search for IDs 1 and 7. The offline CLI remains
 entirely in memory. The two-portion ₹544 check is a separate regression outside original ID 1.
 
-**Competition results are pending.** Phase 6A implements the evaluator and tests it with synthetic traffic. The competition requires at least 25 supplied cases end to end. The intended run covers all 40. Dry runs, fixtures, unit tests and HTTP runs against a mock provider cannot supply those results.
+**Live M6 evaluation results recorded on 2026-12-27** (original runner/scorer untouched; run artifacts remain git-ignored under `docs/evaluations/runs/`):
+- **Baseline** (`phase6b-live-baseline-40`, `2151f66`): `19/40 (47.5%)`, `6` `quantity` violations, `2.275` avg tool calls, `$0.2149` / `₹19.95` paid-tier-equiv. (`35/40` LLM; `$0.00` billed).
+- **Post-fix** (`phase6b-live-rerun-40`, `a026d47`): **`34/40 (85.0%)`**, **`0/40 (0.0%)` constraint violations**, `1.675` avg tool calls, `35.9s / 34.6s / 52.7s` mean/p50/p95 E2E latency, **`$0.1613` / `₹14.97`** paid-tier-equiv. (`34/40` LLM; `$0.00` billed).
+- **Separate targeted Phase 7F check** (`phase7f-verify-6`, `213da71`, `IDs 5, 15, 19, 20, 29, 34` — not blended into `34/40`): `0` failed, `0` violations, `1.33` avg tool calls. See [docs/SCORECARD.md](../SCORECARD.md) and [README.md](../../README.md).
 
 ## Setup and offline checks
 
