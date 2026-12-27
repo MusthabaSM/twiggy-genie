@@ -623,12 +623,15 @@ def test_completed_checkout_replay_and_status_endpoint_no_duplicate(tmp_path, mo
     """Scenario 9: replay strips internal marker, returns exact order, zero duplicate orders."""
     import json
 
-    from app.api.chat import get_chat_vault_factory
+    from app.api.chat import ProviderHandle, get_chat_provider_factory, get_chat_vault_factory
 
     _, engine, factory, app, store, vault, quota, _ = _setup_env(
         tmp_path, monkeypatch, "corr_replay"
     )
     app.dependency_overrides[get_chat_vault_factory] = lambda: lambda: vault
+    app.dependency_overrides[get_chat_provider_factory] = lambda: (
+        lambda: ProviderHandle(provider=MockLLMProvider(scripts=[]), close_on_finish=False)
+    )
     try:
 
         def _extract_order_placed_id(sse_text: str) -> UUID:
