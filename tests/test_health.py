@@ -153,7 +153,7 @@ def test_check_database_readiness_detects_empty_partial_and_complete_catalogue()
         assert (ready, reason) == (False, "migration_incompatible")
 
         # Current compatible head revision with empty catalogue
-        head_rev = next(iter(COMPATIBLE_ALEMBIC_REVISIONS))
+        head_rev = "0005_group_ordering"
         with test_engine.begin() as conn:
             conn.execute(text("DELETE FROM alembic_version"))
             conn.execute(
@@ -246,6 +246,58 @@ def test_production_config_readiness_checks_fernet_and_gemini_key(
 
     monkeypatch.setattr(settings, "agent_approval_key", "not-a-valid-fernet-key")
     assert check_production_config_readiness() == (False, "config_incomplete")
+
+
+def test_check_database_readiness_accepts_0004_and_0005_compatibly() -> None:
+    assert {"0004_chat_request_idempotency", "0005_group_ordering"} == COMPATIBLE_ALEMBIC_REVISIONS
+    test_engine = create_db_engine("sqlite:///:memory:")
+    try:
+        with test_engine.begin() as conn:
+            for table in (
+                set(EXPECTED_CATALOGUE_COUNTS)
+                | set(REQUIRED_COMMERCE_TABLES)
+                | set(REQUIRED_CHAT_TABLES)
+            ):
+                conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+            conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL)"))
+            conn.execute(
+                text("INSERT INTO alembic_version VALUES ('0004_chat_request_idempotency')")
+            )
+            for table, count in EXPECTED_CATALOGUE_COUNTS.items():
+                rows = [{"id": idx} for idx in range(1, count + 1)]
+                conn.execute(text(f"INSERT INTO {table} (id) VALUES (:id)"), rows)
+
+        # Valid 0004 schema without group tables is accepted for zero-downtime rollout.
+        assert check_database_readiness(test_engine) == (True, None)
+
+        # 0005 revision without group tables must fail as schema_missing.
+        with test_engine.begin() as conn:
+            conn.execute(text("DELETE FROM alembic_version"))
+            conn.execute(text("INSERT INTO alembic_version VALUES ('0005_group_ordering')"))
+        assert check_database_readiness(test_engine) == (False, "schema_missing")
+
+        # Mixed dual revisions must fail as migration_incompatible.
+        with test_engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO alembic_version VALUES ('0004_chat_request_idempotency')")
+            )
+        assert check_database_readiness(test_engine) == (False, "migration_incompatible")
+
+        # Adding all group tables with single 0005 revision succeeds.
+        with test_engine.begin() as conn:
+            conn.execute(text("DELETE FROM alembic_version"))
+            conn.execute(text("INSERT INTO alembic_version VALUES ('0005_group_ordering')"))
+            for table in REQUIRED_GROUP_TABLES:
+                conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+        assert check_database_readiness(test_engine) == (True, None)
+
+        # Unsupported revision 0003 stays rejected.
+        with test_engine.begin() as conn:
+            conn.execute(text("DELETE FROM alembic_version"))
+            conn.execute(text("INSERT INTO alembic_version VALUES ('0003_agent_conversations')"))
+        assert check_database_readiness(test_engine) == (False, "migration_incompatible")
+    finally:
+        test_engine.dispose()
 
 
 def test_ready_endpoint_wires_check_config_true_in_production(

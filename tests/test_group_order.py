@@ -321,7 +321,8 @@ def test_0005_upgrade_preserves_existing_cart(request, tmp_path, monkeypatch, di
         migrate(engine, "0004_chat_request_idempotency")
         with Session(engine) as db:
             seed_database(db)
-        assert db_session.check_database_readiness(engine) == (False, "schema_missing")
+        # Backward-compatible rollout readiness accepts valid 0004 before migration.
+        assert db_session.check_database_readiness(engine) == (True, None)
         with Session(engine) as db, db.begin():
             owner = User(is_eval=True)
             db.add(owner)

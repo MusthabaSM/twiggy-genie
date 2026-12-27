@@ -46,7 +46,9 @@ REQUIRED_CHAT_TABLES: frozenset[str] = frozenset(
 REQUIRED_GROUP_TABLES: frozenset[str] = frozenset(
     {"shared_orders", "shared_order_members", "shared_order_lines"}
 )
-COMPATIBLE_ALEMBIC_REVISIONS: frozenset[str] = frozenset({"0005_group_ordering"})
+COMPATIBLE_ALEMBIC_REVISIONS: frozenset[str] = frozenset(
+    {"0004_chat_request_idempotency", "0005_group_ordering"}
+)
 
 
 def create_db_engine(
@@ -160,13 +162,12 @@ def check_database_readiness(
                 return (False, "unexpected_result")
 
             existing_tables = set(inspect(conn).get_table_names())
-            required_tables = (
+            base_tables = (
                 set(EXPECTED_CATALOGUE_COUNTS)
                 | set(REQUIRED_COMMERCE_TABLES)
                 | set(REQUIRED_CHAT_TABLES)
-                | set(REQUIRED_GROUP_TABLES)
             )
-            if not required_tables.issubset(existing_tables):
+            if not base_tables.issubset(existing_tables):
                 return (False, "schema_missing")
 
             if "alembic_version" not in existing_tables:
@@ -175,8 +176,13 @@ def check_database_readiness(
                 str(r)
                 for r in conn.execute(text("SELECT version_num FROM alembic_version")).scalars()
             }
-            if not revisions or not revisions.issubset(COMPATIBLE_ALEMBIC_REVISIONS):
+            if len(revisions) != 1 or not revisions.issubset(COMPATIBLE_ALEMBIC_REVISIONS):
                 return (False, "migration_incompatible")
+            active_revision = next(iter(revisions))
+            if active_revision == "0005_group_ordering" and not REQUIRED_GROUP_TABLES.issubset(
+                existing_tables
+            ):
+                return (False, "schema_missing")
 
             counts_row = (
                 conn.execute(
