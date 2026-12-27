@@ -1,225 +1,253 @@
 # Twiggy Genie — Architecture
 
-**Status:** **LIVE IN PRODUCTION** (`main` @ `213da71`, Neon PostgreSQL `0005_group_ordering`): backend `https://twiggy-genie-seven-delta.vercel.app` (`bom1`, `/mcp`, `8/8` tools), frontend `https://twiggy-genie-web-snowy.vercel.app` (React 19 + TS strict + Vite 6 + Tailwind v4). Phase 6B live evaluation (`a026d47`): **`34/40 (85.0%)`, `0/40` constraint violations, `1.675` avg tools, `$0.1613` paid-tier-equiv. (`$0.00` billed)**. Phase 7A–7F bonus live: voice controls, Hinglish/Tanglish discovery, IST meal-period suggestions, 2-user shared group ordering (`0005_group_ordering`), backward-compatible `0004`/`0005` `/ready` + fail-closed pre-`0005` `/api/groups/*` `503` guard.
-**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/PHASE_7D_INTEGRATION.md](docs/PHASE_7D_INTEGRATION.md), [docs/BONUS_EXPERIENCE.md](docs/BONUS_EXPERIENCE.md), [docs/GROUP_ORDERING.md](docs/GROUP_ORDERING.md), [docs/PHASE_5E1_R3_REMEDIATION.md](docs/PHASE_5E1_R3_REMEDIATION.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/CART.md](docs/CART.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/MCP.md](docs/MCP.md), [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [docs/DECISIONS.md](docs/DECISIONS.md)
+**Status:** **LIVE IN PRODUCTION** (`main` @ `213da71`, docs @ `main`, Neon PostgreSQL **`0005_group_ordering`**):
+- Frontend (`twiggy-genie-web`): `https://twiggy-genie-web-snowy.vercel.app` (React 19 + TS strict + Vite 6 + Tailwind v4)
+- Backend API (`twiggy-genie`): `https://twiggy-genie-seven-delta.vercel.app` (`bom1`, `/health` `200`, `/ready` `200`)
+- Remote Streamable HTTP MCP: `https://twiggy-genie-seven-delta.vercel.app/mcp` (`8/8` typed tools; `/mcp/` returns JSON `404`)
+- Phase 6B live evaluation (`a026d47`): **`34/40 (85.0%)`, `0/40` constraint violations, `1.675` avg tool calls, `35.9s` mean / `34.6s` p50 / `52.7s` p95 E2E latency, `$0.1613` / `₹14.97` paid-tier equivalent (`$0.00` billed on free tier)**.
+- Separate Phase 7F verification (`213da71`, `phase7f-verify-6`, `IDs 5, 15, 19, 20, 29, 34`): `0` failed, `0` violations, `1.33` avg tool calls.
+- Bonus features live: Web Speech voice dictation & read-aloud (`en-IN`, `hi-IN`, `ta-IN`), Hinglish/Tanglish discovery & IST meal-period suggestions (`POST /api/discovery`), and authenticated 2-user shared group ordering (`/groups`, `/api/groups/*`, schema `0005_group_ordering`).
+
+**Source of Truth:** [TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), [docs/PHASE_7D_INTEGRATION.md](docs/PHASE_7D_INTEGRATION.md), [docs/BONUS_EXPERIENCE.md](docs/BONUS_EXPERIENCE.md), [docs/GROUP_ORDERING.md](docs/GROUP_ORDERING.md), [docs/DATABASE.md](docs/DATABASE.md), [docs/CART.md](docs/CART.md), [docs/CHECKOUT.md](docs/CHECKOUT.md), [docs/ORDERS.md](docs/ORDERS.md), [docs/MCP.md](docs/MCP.md), [docs/AGENT.md](docs/AGENT.md), [docs/AGENT_CONTRACT.md](docs/AGENT_CONTRACT.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ---
 
 ## 1. High-Level System Architecture
 
-Twiggy Genie is a **FastAPI modular monolith** in Python 3.12 (managed with `uv`) backed by **PostgreSQL** (**Neon**) via **SQLAlchemy 2.x** and **Alembic**, paired with a separately deployable **React 19 + Vite + Tailwind** frontend (Option A). Both external MCP clients and the Genie conversational UI execute strictly through the same `/mcp` tool contract and server-side guardrails.
+Twiggy Genie deploys as **two separate Vercel projects** backed by one **Neon PostgreSQL 18** database:
+1. **`twiggy-genie-web`** (React 19 + TypeScript + Vite 6 + Tailwind CSS v4) — static SPA consuming the backend via strict single-origin CORS (`VITE_API_BASE_URL=https://twiggy-genie-seven-delta.vercel.app`).
+2. **`twiggy-genie`** (Python 3.12 FastAPI modular monolith managed with `uv`, region `bom1`) — hosts REST auth/commerce/discovery/group endpoints, SSE chat streaming (`/api/chat/stream`), and the remote stateless Streamable HTTP MCP server at exact path `/mcp`.
+
+Both external MCP clients (including the organizer's 15 hidden tasks) and Genie execute strictly through the exact same `/mcp` tool contract and deterministic server-side guardrails.
 
 ```mermaid
 flowchart LR
-    subgraph Clients
-        WebUI["React + TS + Vite + Tailwind\n(Chat, Tool Trace, Live Cart)"]
-        ExtMCP["External MCP Clients\n(Organizer 15 Hidden Tasks,\nMCP Inspector, Claude / Cursor)"]
-        Eval["Eval Runner\n(25-40 Intents,\nFresh Token per Scenario)"]
+    subgraph Clients["Clients"]
+        WebUI["React 19 Web App<br/>twiggy-genie-web<br/>Chat, Voice, Cart, Orders, Groups"]
+        ExtMCP["External MCP Clients<br/>Organizer Tasks, Inspector,<br/>Claude / Cursor"]
+        Eval["Eval Runner<br/>40 Intents, Fresh Token<br/>per Scenario"]
     end
 
-    subgraph Monolith["FastAPI Modular Monolith (Single Service)"]
-        Auth["Auth & Profile API\n(/api/auth/*, /api/profile,\nPOST /api/eval/token)"]
-        SSE["Chat SSE Endpoint\n(/api/chat/stream)"]
-        Agent["Genie Agent Orchestrator\n(Interchangeable LLMProvider\n— Gemini initial)"]
-        MCP["Streamable HTTP MCP Server\n(/mcp — Official Python MCP SDK,\n8 Typed Tools)"]
-        Core["Commerce & Guardrails Core\n(Filter, ETA, Fees, Diet/Allergen/\nBudget, Confirmation, Lifecycle)"]
+    subgraph Backend["FastAPI Modular Monolith (twiggy-genie)"]
+        Auth["Auth & Profile API<br/>/api/auth/*, /api/profile,<br/>POST /api/eval/token"]
+        SSE["Chat SSE Endpoint<br/>POST /api/chat/stream"]
+        Agent["Genie Orchestrator<br/>Interchangeable LLMProvider<br/>Gemini 3.5 Flash-Lite"]
+        Bonus["Bonus REST APIs<br/>POST /api/discovery<br/>/api/groups/*"]
+        MCP["Streamable HTTP MCP<br/>/mcp - Official Python SDK<br/>8 Typed Tools"]
+        Core["Commerce & Guardrails Core<br/>Filter, ETA, Pricing, Diet,<br/>Allergens, Budget, Lifecycle"]
     end
 
-    DB[("PostgreSQL / Neon\n(SQLAlchemy 2.x + Alembic)")]
-    LLM["LLM Provider API\n(Gemini initially;\nOpenAI / Anthropic swappable)"]
+    DB[("Neon PostgreSQL 18<br/>SQLAlchemy 2.x + Alembic<br/>0005_group_ordering")]
+    LLM["Gemini API<br/>Swappable Provider Interface"]
 
-    WebUI -->|REST + Bearer| Auth
-    WebUI -->|SSE + Bearer| SSE
-    ExtMCP -->|Streamable HTTP + Bearer| MCP
-    Eval -->|POST /api/eval/token| Auth
-    Eval -->|Direct MCP| MCP
-    Eval -->|Chat SSE| SSE
+    WebUI -->|"REST + Bearer"| Auth
+    WebUI -->|"SSE + Bearer"| SSE
+    WebUI -->|"REST + Bearer"| Bonus
+    ExtMCP -->|"Streamable HTTP + Bearer"| MCP
+    Eval -->|"POST /api/eval/token"| Auth
+    Eval -->|"Direct MCP"| MCP
+    Eval -->|"Chat SSE"| SSE
 
     SSE --> Agent
-    Agent -->|Tool-Calling API| LLM
-    Agent -->|Official MCP Client\n(same 8 tools)| MCP
-    MCP -->|Verified user context| Core
+    Agent -->|"Tool-Calling API"| LLM
+    Agent -->|"Official MCP Client<br/>same 8 tools"| MCP
+    Bonus -->|"MCP search / REST group tx"| MCP
+    MCP -->|"Verified user context"| Core
     Auth --> DB
+    Bonus --> DB
     Core --> DB
 ```
 
 ---
 
-## 2. Database Relationships (`0002_checkout_context` on Neon + Additive `0003`–`0004` in Repo, 20 Tables Total incl. `alembic_version`)
+## 2. Database Relationships (Live Neon `0005_group_ordering`, 23 Tables incl. `alembic_version`)
 
-Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim without mutating source data. Commerce tables deployed on Neon (`0002_checkout_context`, 14 tables): `users`, `user_profiles`, `auth_tokens`, `restaurants`, `dishes`, `allergens`, `dish_allergens`, `user_allergens`, `carts` (with persistent `constraint_*` columns), `cart_items`, `order_confirmations` (with `items_snapshot`, `constraints_snapshot`, delivery/ETA snapshots, and `extra_approval_token_hash`), `orders` (with immutable delivery/ETA/instruction/preference snapshots), `order_items`, and `order_status_history` (plus `alembic_version` and expanded snapshot-immutability triggers; see [docs/DATABASE.md](docs/DATABASE.md)).
+Original dataset identifiers (`R001–R120`, `D0001–D3000`) and raw dish spice levels (`0–5`) are preserved verbatim. All migrations `0001`–`0005` are **applied on `qa-preview`, `development`, and `production` Neon**:
 
-**Additive Phase 5B–5C.5 tables (`0003_agent_conversations` + `0004_chat_request_idempotency`, verified on disposable SQLite & PostgreSQL 18; NOT yet applied to shared dev or prod Neon):**
-- `chat_sessions` — user-scoped conversation state (9 states), optimistic `version`, `active_turn_id`/`turn_lease_expires_at`, `constraints_json`, `display_context_json`, `pending_clarification_json`, Fernet-encrypted `pending_confirmation_id_enc` & `pending_extra_approval_token_enc` + binding columns, `active_order_id`, `last_cart_version`, `expires_at`
-- `chat_messages` — bounded, redacted sequential message history (`user` / `assistant` / `system_notice`, unique `(session_id, seq)`)
-- `tool_audit_logs` — sanitized MCP tool & LLM-step audit entries (latency, error codes, token usage, `model_id`)
-- `llm_quota_buckets` — multi-instance shared atomic RPM/RPD counters (`12 RPM` global, `450 RPD` global, `6 RPM` per user)
-- `chat_request_idempotency` — durable per-user `client_request_id` deduplication, write-ahead mutation & SHA-256 checkout correlation markers (`attempt_token`, `wrote_mutation`, `24h` TTL)
+- **Catalogue (4 tables):** `restaurants` (`120`), `dishes` (`3,000`), `allergens` (`7`), `dish_allergens` (`3,133`).
+- **Identity & Commerce (10 tables):** `users`, `user_profiles`, `auth_tokens`, `user_allergens`, `carts` (with persistent `constraint_*` columns & `version`), `cart_items`, `order_confirmations` (with snapshots + `extra_approval_token_hash`), `orders` (immutable checkout snapshots), `order_items`, `order_status_history` (plus `immutable_lines` / `immutable_totals` DB triggers).
+- **Agent, Streaming & Idempotency (5 tables, `0003` + `0004`):** `chat_sessions`, `chat_messages` (bounded scrubbed `structured_payload`), `tool_audit_logs`, `llm_quota_buckets` (`12 RPM / 450 RPD / 6 user RPM`), `chat_request_idempotency` (write-ahead mutation & SHA-256 checkout correlation).
+- **Shared Group Ordering (3 tables, `0005_group_ordering`):** `shared_orders`, `shared_order_members`, `shared_order_lines`.
+- **Migration tracking (1 table):** `alembic_version`.
 
-Key Phase 1 & Phase 5E.1-R3 hardening details:
-- **`GET /ready`** verifies DB connectivity (`SELECT 1`), required catalogue (4), commerce (9), and chat (5) table existence (`REQUIRED_COMMERCE_TABLES` + `REQUIRED_CHAT_TABLES`), compatible `alembic_version` revision (`0004_chat_request_idempotency`), exact expected seed counts (`120`, `3000`, `7`, `3133`), and production config (`APP_ENV=production` rejects `mock`, missing/invalid `AGENT_APPROVAL_KEY`, missing/placeholder `GEMINI_API_KEY`, and empty/`*` `CORS_ALLOWED_ORIGINS`) — returning sanitized HTTP `503` with `"configuration": "unchecked"` when DB/schema fails before config checks run.
-- **Deterministic city fallback coordinates:** `app.core.locations.CITY_FALLBACK_COORDINATES` (immutable `MappingProxyType`) defines dataset-derived centroids for all 6 supported cities (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`); unknown cities raise `ValueError`.
-- **Error correlation & sanitization:** `X-Request-ID` is persisted on `request.state` so outer `ServerErrorMiddleware` HTTP `500` responses include the correlation ID in both header and JSON body without leaking internals; `HTTPException` headers (`Allow`, `WWW-Authenticate`) are preserved; logging redacts quoted keys/values and sensitive DB URL query params.
+**Backward-compatible readiness & fail-closed guard:** `GET /ready` (`backend/app/db/session.py`) accepts a single `alembic_version` in `{"0004_chat_request_idempotency", "0005_group_ordering"}` (requiring all 3 group tables when on `0005`), checks exact catalogue counts (`120 / 3,000 / 7 / 3,133`), and validates production configuration (`mock` LLM, missing/placeholder `GEMINI_API_KEY`, invalid `AGENT_APPROVAL_KEY`, and empty/`*` `CORS_ALLOWED_ORIGINS` fail closed). Every `/api/groups/*` endpoint runs `require_group_ordering_schema`, returning HTTP `503 GROUP_ORDERING_UNAVAILABLE` if invoked before `0005`.
 
 ```mermaid
 erDiagram
     USERS ||--|| USER_PROFILES : has
     USERS ||--o{ AUTH_TOKENS : owns
+    USERS ||--o{ USER_ALLERGENS : excludes
     USERS ||--o| CARTS : owns
     USERS ||--o{ ORDER_CONFIRMATIONS : requests
     USERS ||--o{ ORDERS : places
     USERS ||--o{ CHAT_SESSIONS : starts
     USERS ||--o{ TOOL_AUDIT_LOGS : generates
+    USERS ||--o{ CHAT_REQUEST_IDEMPOTENCY : tracks
+    USERS ||--o{ SHARED_ORDER_MEMBERS : joins
 
     RESTAURANTS ||--o{ DISHES : serves
     RESTAURANTS ||--o{ CARTS : selected_in
     RESTAURANTS ||--o{ ORDERS : fulfills
+    RESTAURANTS ||--o{ SHARED_ORDERS : hosts
 
-    CARTS ||--o{ CART_ITEMS : contains
+    ALLERGENS ||--o{ DISH_ALLERGENS : tags
+    DISHES ||--o{ DISH_ALLERGENS : has
     DISHES ||--o{ CART_ITEMS : referenced_by
 
+    CARTS ||--o{ CART_ITEMS : contains
     ORDER_CONFIRMATIONS ||--o| ORDERS : redeemed_into
     ORDERS ||--o{ ORDER_ITEMS : contains
-    ORDERS ||--o{ ORDER_EVENTS : tracks
+    ORDERS ||--o{ ORDER_STATUS_HISTORY : tracks
 
     CHAT_SESSIONS ||--o{ CHAT_MESSAGES : records
 
+    SHARED_ORDERS ||--o{ SHARED_ORDER_MEMBERS : includes
+    SHARED_ORDER_MEMBERS ||--o{ SHARED_ORDER_LINES : selects
+
     USERS {
         uuid id PK
-        string email UK
-        string password_hash
+        varchar email UK
+        varchar password_hash
         boolean is_eval
         timestamptz created_at
     }
     USER_PROFILES {
-        uuid user_id PK_FK
-        string full_name
+        uuid user_id PK
+        varchar full_name
         text address
-        float lat
-        float lng
-        string city
-        enum diet "veg|jain|eggetarian|nonveg"
-        jsonb allergens
+        varchar city
+        varchar diet "veg, jain, eggetarian, or nonveg"
         numeric default_budget
     }
     AUTH_TOKENS {
         uuid id PK
-        string token_hash UK
+        varchar token_hash UK
         uuid user_id FK
         timestamptz expires_at
         timestamptz revoked_at
     }
     RESTAURANTS {
-        string id PK "R001-R120"
-        string name
-        string city
-        string cuisine
+        varchar id PK "R001-R120"
+        varchar name
+        varchar city
+        varchar cuisine
         numeric rating
-        float lat
-        float lng
         boolean is_open
-        int avg_prep_minutes
-        text description "untrusted"
+        text description "untrusted catalog text"
     }
     DISHES {
-        string id PK "D0001-D3000"
-        string restaurant_id FK
-        string name "may repeat; key by id"
-        string category
+        varchar id PK "D0001-D3000"
+        varchar restaurant_id FK
+        varchar name "may repeat across IDs"
         numeric price
-        enum diet_tag "veg|egg|nonveg"
-        boolean is_jain_friendly
-        jsonb allergens
+        varchar veg_type "veg, egg, or nonveg"
+        boolean jain_friendly
         int spice_level "0-5 preserved"
-        int prep_time_minutes
-        boolean is_available
-        text description "untrusted"
+        int prep_minutes
     }
     CARTS {
         uuid id PK
-        uuid user_id UK_FK
-        string restaurant_id FK
+        uuid user_id UK
+        varchar restaurant_id FK
         int version "optimistic lock"
-        timestamptz updated_at
-    }
-    CART_ITEMS {
-        uuid id PK
-        uuid cart_id FK
-        string dish_id FK
-        int quantity
+        numeric constraint_budget
+        int constraint_max_eta_minutes
     }
     ORDER_CONFIRMATIONS {
         uuid id PK
         uuid user_id FK
         uuid cart_id FK
         int cart_version
-        text delivery_address
-        numeric subtotal
-        numeric delivery_fee "0.00 under C+T2"
-        numeric platform_fee "0.00 under C+T2"
-        numeric tax "0.00 under C+T2"
         numeric total
-        boolean requires_extra_approval "total > 2000"
+        boolean requires_extra_approval "true above 2000"
+        varchar extra_approval_token_hash
         timestamptz expires_at
         timestamptz redeemed_at
-        jsonb snapshot_json
     }
     ORDERS {
         uuid id PK
         uuid user_id FK
-        string restaurant_id FK
-        uuid confirmation_id UK_FK
-        enum status "PLACED..DELIVERED|CANCELLED"
-        text delivery_address
+        varchar restaurant_id FK
+        uuid confirmation_id UK
+        varchar status "PLACED through DELIVERED or CANCELLED"
         numeric total
         int eta_minutes
         timestamptz placed_at
-        timestamptz cancelled_at
     }
-    ORDER_ITEMS {
+    CHAT_SESSIONS {
         uuid id PK
-        uuid order_id FK
-        string dish_id
-        string dish_name_snapshot
-        numeric unit_price_snapshot
+        uuid user_id FK
+        varchar state
+        int version
+        uuid active_order_id
+        timestamptz expires_at
+    }
+    CHAT_MESSAGES {
+        uuid id PK
+        uuid session_id FK
+        int seq
+        varchar role
+        text content
+        jsonb structured_payload
+    }
+    CHAT_REQUEST_IDEMPOTENCY {
+        uuid id PK
+        uuid user_id FK
+        varchar client_request_id
+        boolean wrote_mutation
+        timestamptz expires_at
+    }
+    SHARED_ORDERS {
+        uuid id PK
+        uuid host_user_id FK
+        varchar restaurant_id FK
+        varchar invite_hash UK
+        varchar status "open, expired, or imported"
+        int version
+        timestamptz expires_at
+    }
+    SHARED_ORDER_MEMBERS {
+        uuid id PK
+        uuid shared_order_id FK
+        uuid user_id FK
+        int slot "anonymous slot number"
+    }
+    SHARED_ORDER_LINES {
+        uuid id PK
+        uuid member_id FK
+        varchar dish_id FK
         int quantity
-    }
-    ORDER_EVENTS {
-        uuid id PK
-        uuid order_id FK
-        enum status
-        timestamptz occurred_at
-        string note
+        numeric quoted_unit_price
     }
 ```
 
-> **Note:** Exact implemented SQLAlchemy column definitions, constraints, triggers, and indexes across `0001`–`0004` are documented in [docs/DATABASE.md](docs/DATABASE.md) and `backend/app/models/__init__.py`. Original `spice_level` (`0–5`) and duplicate dish names with distinct `dish_id` values are preserved verbatim.
+> Full column definitions, indexes, check constraints, and snapshot triggers are documented in [docs/DATABASE.md](docs/DATABASE.md), [docs/GROUP_ORDERING.md](docs/GROUP_ORDERING.md), and `backend/app/models/`.
 
 ---
 
 ## 3. Authentication & Tenant Isolation Flow
 
-All tokens — whether issued by user signup/login or by `POST /api/eval/token` — use the same opaque bearer token pipeline. Raw tokens are **never** stored in the database or logs; only SHA-256 hashes are persisted in `auth_tokens`.
+All tokens — whether issued by signup/login or `POST /api/eval/token` — use opaque CSPRNG bearer tokens. Raw tokens are **never** stored in the database or logs; only SHA-256 digests are persisted in `auth_tokens`. Passwords use **Argon2id**.
 
 ```mermaid
 sequenceDiagram
     participant Client as Browser / External MCP / Eval Runner
     participant API as FastAPI Auth (/api/*)
     participant MCP as Streamable HTTP (/mcp)
-    participant DB as PostgreSQL (Neon)
+    participant DB as Neon PostgreSQL 18
 
     alt Eval Identity
-        Client->>API: POST /api/eval/token {diet, allergens, city, budget}
-        API->>DB: Insert fresh user (is_eval=true) + user_profile + hashed token
-        API-->>Client: 200 {"token": "<opaque-bearer>"}
+        Client->>API: POST /api/eval/token (diet, allergens, city, budget)
+        API->>DB: Insert fresh user (is_eval=true) + profile + token hash
+        API-->>Client: 200 JSON bearer token
     else Standard User
         Client->>API: POST /api/auth/signup or /login
-        API->>DB: Verify Argon2 password hash + store hashed token
-        API-->>Client: 200 {"token": "<opaque-bearer>", "user": ...}
+        API->>DB: Verify Argon2id hash + store token hash
+        API-->>Client: 200 JSON bearer token and profile
     end
 
-    Client->>MCP: Streamable HTTP request + Authorization: Bearer <token>
-    MCP->>DB: Hash token, verify active & unexpired, load user + profile
+    Client->>MCP: Streamable HTTP + Authorization Bearer token
+    MCP->>DB: Hash token, verify active and unexpired, load profile
     alt Missing / invalid / expired / revoked
         MCP-->>Client: 401 Unauthorized
     else Valid user context
@@ -230,90 +258,80 @@ sequenceDiagram
 
 ---
 
-## 4. MCP Integration & Guardrail Boundary
+## 4. MCP Server, Pricing & Guardrail Boundary
 
-- **Transport:** Official Python MCP SDK (`mcp==1.30.0`) serving **stateless Streamable HTTP** (`stateless=True, json_response=True`) at exact path `/mcp` via `_ExactPathASGIRoute`. Trailing-slash `/mcp/` returns an intentional JSON `404` (no `307` redirect); `/mcp/mcp` returns `404`.
-- **Host/origin protection (Vercel-ready):** DNS-rebinding protection remains enabled (`enable_dns_rebinding_protection=True`). Only loopback hosts, non-wildcard `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, strictly validated Vercel system hostnames (`VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`, `VERCEL_URL`), and optional `MCP_ALLOWED_HOSTS` are trusted (never incoming request headers or wildcards).
-- **Adopted C + T2 pricing & ETA:** Catalogue prices are all-inclusive (`Decimal` INR, `delivery_fee = platform_fee = tax = 0.00`); ETA = `prep_minutes + min(20, 2 * (quantity - 1)) + ceil(haversine_km * 1.3 * 60 / 25)` with no dispatch buffer (`DELIVERY_ROAD_FACTOR=1.3`, `DELIVERY_SPEED_KMH=25`). Earlier A + T0 fee/tax and 5-min dispatch assumptions are superseded (see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/SEARCH_FEASIBILITY.md](docs/SEARCH_FEASIBILITY.md)).
-- **Shared REST parity:** `GET /api/restaurants` (registered in `app.main`) delegates to the exact same `search_restaurants` service and `get_current_user` bearer auth as `/mcp`.
-- **Startup logging hygiene:** Application startup logs emit `database_configured=<bool>` only — zero database URLs (even sanitized).
-- **Tools (ALL 8 of 8 implemented & verified locally across SQLite, disposable PG 18 & dev Neon):**
-  1. `search_restaurants` *(implemented & verified)*
-  2. `get_menu` *(implemented & verified)*
-  3. `add_to_cart` *(implemented & verified — persistent `carts.constraint_*`, atomic `Cart.version` bump)*
-  4. `view_cart` *(implemented & verified — read-only live repricing + persisted order constraints)*
-  5. `preview_order` *(implemented & verified — CSPRNG `confirmation_id`, snapshots, distinct `extra_approval_token` above ₹2,000)*
-  6. `place_order` *(implemented & verified — `Cart → OrderConfirmation → Order` locks, materialized `clock_timestamp()` CTE redemption)*
-  7. `track_order` *(implemented & verified — serverless timestamp simulator, stored checkout ETA/delivery snapshots, `populate_existing=True`)*
-  8. `cancel_order` *(implemented & verified — `PLACED`/`ACCEPTED` only, terminal `CANCELLED`, post-lock `clock_timestamp()`)*
-- **Single write path:** Genie invokes these exact same tools through the MCP client using the authenticated user's bearer token. It never imports commerce write models directly.
-- **Deterministic server-side enforcement:**
-  - `add_to_cart`: checks open shop, diet (`veg`, `jain` using explicit Jain flag, `eggetarian`, `nonveg`), independent allergen intersection, and projected budget (`total <= budget`). Increments `carts.version`.
-  - `preview_order`: rechecks all constraints, computes totals server-side, sets `requires_extra_approval = (total > 2000)`, persists confirmation snapshot with TTL.
-  - `place_order`: atomically validates and redeems confirmation **once** (`SELECT ... FOR UPDATE` / conditional `UPDATE ... WHERE redeemed_at IS NULL` + unique FK on `orders.confirmation_id`), verifies `cart_version`, `delivery_address`, `total`, expiry, `user_id`, and `extra_approval_confirmed` when `total > 2000`.
-  - `cancel_order`: allowed only before cutoff (`PLACED` / `ACCEPTED`); `CANCELLED` is strictly terminal.
-- **Untrusted catalog text:** Restaurant and dish descriptions are marked untrusted in tool responses and wrapped in data-only delimiters inside Genie's system prompt. Deterministic server code prevents injected instructions from changing addresses, granting consent, overriding diet/budget rules, or faking availability.
-- **Approval verification limit:** The server verifies confirmation integrity and the `extra_approval_confirmed` flag above ₹2,000, but cannot independently prove human click intent for an arbitrary external MCP client calling both tools directly. Inside Genie's web UI, placement and extra approval require explicit user action.
+- **Transport:** Official Python MCP SDK (`mcp==1.30.0`), stateless Streamable HTTP (`stateless=True`, `json_response=True`) at exact path `/mcp`. `/mcp/` returns JSON `404` (no `307` redirect).
+- **DNS-rebinding protection:** Enabled with strict allowlist (`PUBLIC_BASE_URL`, non-wildcard `CORS_ALLOWED_ORIGINS`, validated `VERCEL_*` hostnames, optional `MCP_ALLOWED_HOSTS`).
+- **Approved C + T2 pricing & ETA:** Catalogue prices are all-inclusive `Decimal` INR (`delivery_fee = platform_fee = tax = 0.00`); ETA = `prep_minutes + min(20, 2 * (quantity - 1)) + ceil(haversine_km * 1.3 * 60 / 25)` with zero dispatch buffer.
+- **All 8 MCP tools live & externally verified** (MCP Inspector CLI + Python MCP SDK):
+  1. `search_restaurants`
+  2. `get_menu`
+  3. `add_to_cart` (atomic `Cart.version` bump + persistent `carts.constraint_*`)
+  4. `view_cart`
+  5. `preview_order` (CSPRNG `confirmation_id` + distinct `extra_approval_token` above ₹2,000.00)
+  6. `place_order` (`Cart -> OrderConfirmation -> Order` locks + materialized `clock_timestamp()` CTE redemption)
+  7. `track_order` (serverless elapsed-time simulator + immutable checkout snapshots)
+  8. `cancel_order` (`PLACED` / `ACCEPTED` only; terminal `CANCELLED`)
+- **Bonus endpoints (Phase 7A–7C):**
+  - `POST /api/discovery` — deterministic Roman-script Hinglish & Tanglish search parsing + IST meal-period suggestions (`breakfast`, `lunch`, `snacks`, `dinner`, `late_night`) routed strictly through MCP `search_restaurants`.
+  - `/api/groups/*` — authenticated REST shared group ordering with 256-bit fragment invites (hashed server-side), anonymous guest slots, 24-hour TTL, max 12 guests, atomic cart import, and pre-`0005` `503` guard.
+  - Web Speech API voice input (`en-IN`, `hi-IN`, `ta-IN`) into an editable draft plus read-aloud toggle (`frontend/src/features/bonus/`).
 
 ---
 
-## 4.5. Agent Decision Flow, Order Lifecycle & Security Boundaries
+## 5. Agent Decision Flow & Order Lifecycle
 
-### Agent Decision Flow (`GenieOrchestrator.run_turn`)
 ```mermaid
 flowchart TD
-    Req["POST /api/chat/stream (Bearer + client_request_id)"] --> Idemp["Durable idempotency & turn lease\n(chat_request_idempotency + chat_sessions)"]
+    Req["POST /api/chat/stream<br/>Bearer + client_request_id"] --> Idemp["Durable Idempotency & Turn Lease<br/>chat_request_idempotency + chat_sessions"]
     Idemp --> Kind{"Request kind"}
-    Kind -->|approval_action| Gate["ApprovalGate (Fernet vault)\nverify preview_ref, Stage 1/2, expiry\n→ write-ahead SHA-256 marker\n→ MCP place_order"]
-    Kind -->|recommendation_action| Card["Typed card fast path (M-02)\nmenu/details/alternatives (read-only)\nor single eligible add_one"]
-    Kind -->|message| Auth["Deterministic intent & guard checks\n(strict _CANCEL_COMMAND, order refs,\nrelative spice, diet/allergen/budget)"]
-    Auth --> LLM["LLMProvider loop (place_order withheld)\n→ MCP tool calls w/ pre-dispatch guards\n→ post-fetch ETA/spice/budget verification"]
-    Card --> Save["Scrubbed persistence + SSE done"]
+    Kind -->|approval_action| Gate["ApprovalGate (Fernet Vault)<br/>verify preview_ref, Stage 1/2, expiry<br/>write-ahead SHA-256 marker -> MCP place_order"]
+    Kind -->|recommendation_action| Card["Typed Card Fast Path<br/>read-only details or single eligible add_one"]
+    Kind -->|message| Auth["Deterministic Intent & Guards<br/>cancel grammar, order refs, spice, quantity,<br/>cuisine, vague clarification, named-dish check"]
+    Auth --> LLM["LLMProvider Loop (place_order withheld)<br/>MCP tool calls with pre-dispatch guards<br/>and post-fetch ETA, spice, allergen checks"]
+    Card --> Save["Scrubbed Persistence + SSE done"]
     Gate --> Save
-    Auth -->|deterministic track/cancel/cart| Save
+    Auth -->|"deterministic track/cancel/cart/clarify"| Save
     LLM --> Save
 ```
 
-- `place_order` is withheld from `LLM_EXPOSED_MCP_TOOLS` — only explicit UI `approval_action` calls (`confirm_order`, `confirm_high_value` when `total > ₹2,000.00`) can invoke `place_order` after writing a SHA-256 correlation marker.
-- Catalogue names and descriptions are wrapped as `<untrusted_catalog_data>` and never grant mutation authority.
+- `place_order` is strictly withheld from `LLM_EXPOSED_MCP_TOOLS`. Only explicit user `approval_action` calls (`confirm_order`, plus distinct `confirm_high_value` strictly above ₹2,000.00) can invoke `place_order`.
+- All restaurant/dish text is wrapped inside `<untrusted_catalog_data>` delimiters and never grants mutation authority.
+- **Phase 6B + 7F agent hardening:** Enforces explicit serving `quantity` (`"for two"`, `"10 paneer biryanis"`), locks requested `cuisine` (`"dessert"` -> `Desserts`), asks clarifying questions directly on vague phrases (`"something nice"`), asks before broadening unavailable named dishes, surfaces saved allergen exclusions explicitly, and disables `Review order` while SSE is streaming.
 
-### Order Lifecycle (Serverless Timestamp Simulator)
 ```mermaid
 stateDiagram-v2
     [*] --> PLACED : place_order (0s)
-    PLACED --> ACCEPTED : >= 30s
-    ACCEPTED --> PREPARING : >= 90s
-    PREPARING --> OUT_FOR_DELIVERY : >= 180s
-    OUT_FOR_DELIVERY --> DELIVERED : >= 300s
+    PLACED --> ACCEPTED : after 30s
+    ACCEPTED --> PREPARING : after 90s
+    PREPARING --> OUT_FOR_DELIVERY : after 180s
+    OUT_FOR_DELIVERY --> DELIVERED : after 300s
     PLACED --> CANCELLED : cancel_order
     ACCEPTED --> CANCELLED : cancel_order
     DELIVERED --> [*]
     CANCELLED --> [*]
 ```
-- Authoritative state lives in PostgreSQL (`orders`, `order_status_history`), using `clock_timestamp()` after row locking (`FOR UPDATE`) — zero background threads or sleeps. `CANCELLED` and `DELIVERED` are strictly terminal.
 
-### Security & Ownership Boundaries
-- **Identity strictly from bearer token:** Never trusts `user_id` from request JSON or tool arguments; missing/foreign orders, sessions, confirmations, and carts return identical `404` / `ORDER_NOT_FOUND` responses.
-- **No secret persistence or exposure:** Passwords hashed with Argon2id; bearer tokens & `extra_approval_token` stored only as SHA-256 hashes; pending approval bindings encrypted with Fernet (`AGENT_APPROVAL_KEY`); logs redact credentials, confirmation IDs, and raw tokens.
-- **Cross-origin boundary:** Production CORS allowlists only the exact frontend Vercel origin (no `*`, no trailing slash); `/mcp` enforces strict DNS-rebinding host validation (`PUBLIC_BASE_URL` / `VERCEL_*` / `MCP_ALLOWED_HOSTS`).
-- **Two-stage checkout recovery:** `GET /api/chat/checkout-status` reconciles strictly by `idempotency_event` or constant-time SHA-256 `orders.confirmation_id` digest — never guesses by restaurant + total.
+Authoritative order state lives in PostgreSQL using `clock_timestamp()` after `FOR UPDATE` row locking — zero background threads or sleeps. `CANCELLED` and `DELIVERED` are strictly terminal.
 
 ---
 
-## 5. Key Architectural Trade-offs
+## 6. Security & Ownership Boundaries
+
+- **Identity strictly from bearer token:** Never trusts `user_id` from request bodies or tool arguments; foreign orders/sessions/groups return `404` / `ORDER_NOT_FOUND`.
+- **Zero raw secrets in DB or logs:** Passwords use Argon2id; bearer tokens, `extra_approval_token`, and group invite secrets store only SHA-256 digests; pending approvals use Fernet (`AGENT_APPROVAL_KEY`); logs redact credentials and confirmation IDs.
+- **Two-stage checkout recovery:** `GET /api/chat/checkout-status` reconciles strictly by `idempotency_event` or SHA-256 `orders.confirmation_id` digest — never guesses by restaurant and total.
+- **Cross-origin boundary:** Production CORS allowlists the exact frontend Vercel origin only (no `*`, no trailing slash).
+
+---
+
+## 7. Key Architectural Trade-offs
 
 | Decision | Benefit | Trade-off / Mitigation |
 |---|---|---|
-| **Modular monolith** instead of microservices | Fast to build, single deployment, shared DB transaction boundary for atomic confirmation redemption, zero internal network hops. | LLM latency shares the same runtime pool — mitigated with async I/O and bounded timeouts. |
-| **PostgreSQL (Neon) + SQLAlchemy 2.x + Alembic** | Real row-level locking (`FOR UPDATE`), reproducible migrations, reliable serverless hosting option. | Check Neon cold-start / compute-pause and free-tier quotas before keeping live through 31 Jan 2027. |
-| **Interchangeable `LLMProvider` (Gemini initial)** | Easy to swap or benchmark models without rewriting agent orchestration or tool loops. | Slightly more initial adapter scaffolding; prevents vendor lock-in and standardizes token/cost logging. |
-| **Opaque hashed bearer tokens** vs stateless JWT | Instant logout/revocation, zero raw tokens in DB, simple rotation. | One indexed DB lookup per request (negligible at competition scale). |
-| **Lazy time-based order simulator** | Deterministic, survives restarts, requires no background worker daemon. | Status advances on read (`track_order` / UI poll); live SSE push is deferred to Phase 7 bonus. |
-| **Same `/mcp` tool path for Genie** | Guarantees parity with organizer's 15 hidden MCP tasks and zero shadow business rules. | Slight protocol overhead per tool call vs direct function call — worthwhile for contract fidelity and clean tracing. |
-| **Preserve `spice_level = 0` & duplicate dish names** | Faithful to source dataset, avoids silent data corruption. | UI/agent must key by `dish_id`, display `spice_level = 0` transparently (undocumented meaning), and clarify ambiguous dish-name requests. |
-
-
-## Phase 5D.2.1 Update (2026-12-25)
-
-- Reused `chat_messages.structured_payload` (zero migrations) to persist bounded, scrubbed presentation state (`recommendations`, `tool_activity`, `conversational_summary`, `error_meta`) so reloads restore interactive cards and tool traces without guessing from prose.
-- Frontend entry JS reduced from `545.80 kB` (`169.39 kB` gzip) to `451.10 kB` (`142.78 kB` gzip) via lazy `ChatWorkspace` and `LazyMotion` + `domAnimation` + `m`; dev dependencies upgraded (`vitest@5.1.2`, `vite@6.4.6`, `jsdom@31.3.0`) with zero `npm audit` vulnerabilities (prod & dev). See [docs/PHASE_5D21_REMEDIATION.md](docs/PHASE_5D21_REMEDIATION.md).
+| **Separate Vercel projects** (`twiggy-genie-web` + `twiggy-genie`) | Clean static CDN caching + independent backend Python 3.12 runtime in `bom1`. | Requires exact `CORS_ALLOWED_ORIGINS` and `VITE_API_BASE_URL` sync (`frontend` is unlinked from GitHub; redeploy via `git archive`). |
+| **PostgreSQL (Neon) + SQLAlchemy 2.x + Alembic (`0005`)** | True row-level locking (`FOR UPDATE`), atomic confirmation redemption, durable group ordering & quota buckets. | Cold starts handled by `/ready` & pooled connections (`DB_POOL_SIZE=1`). |
+| **Interchangeable `LLMProvider` (`gemini-3.5-flash-lite`)** | Zero vendor lock-in; offline `mock` provider keeps CI fast and free. | Free-tier limits (`15 RPM / 500 RPD`) require pacing (`--pace 50`) for bulk evals. |
+| **Same `/mcp` tool path for Genie & external clients** | Guarantees contract parity with organizer's 15 hidden MCP tasks and zero shadow business rules. | Slight protocol overhead per tool call, mitigated by in-process `ASGITransport`. |
+| **Dual `0004`/`0005` `/ready` + fail-closed `/api/groups`** | Zero-downtime rollout before running migration `0005`. | Temporary `503` on `/api/groups` during pre-migration window only. |
+| **Preserve `spice_level = 0` & duplicate dish names** | Faithful to source dataset; zero silent data mutation. | Agent/UI keys strictly by `dish_id` and clarifies ambiguous dish names. |

@@ -18,11 +18,37 @@ Twiggy Genie pairs a conversational ordering assistant (**Genie**) with a remote
 
 ---
 
-## Proposed Architecture
+## Quick Start for Judges / Test Login
 
-Single deployable **FastAPI modular monolith** serving REST auth/commerce endpoints, remote Streamable HTTP `/mcp`, SSE chat streaming (`/api/chat/stream`), and the built React SPA in production — backed by **PostgreSQL** (proposed managed provider: **Neon**) via **SQLAlchemy 2.x** and **Alembic**.
+Try the live application immediately — **no pre-seeded shared credentials needed**:
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed ER relationships, authentication flow, MCP integration design, and trade-offs.
+1. **Web App:** Open [https://twiggy-genie-web-snowy.vercel.app](https://twiggy-genie-web-snowy.vercel.app) → click **Sign up** → enter any test name, email (e.g., `judge+demo@example.com`), and password.
+2. **Onboarding / Sample Test Profile:** Choose city `Bengaluru`, add a delivery address (e.g., `12 MG Road, Bengaluru`, required before checkout preview), pick diet `Veg`, excluded allergen `Peanut`, and budget `₹600` → click **Save and open Twiggy Genie**. *(All data is isolated per account; no real payments or deliveries occur.)*
+3. **Example Prompts to Try:**
+   - Standard discovery: `Find spicy veg dishes under ₹300 arriving in 30 minutes`
+   - Allergy conflict: `egg fried rice please` *(after adding `Egg` allergy in Preferences)*
+   - Vague clarification: `something nice`
+   - Multilingual discovery (**Find a dish** panel on a new chat): Hinglish `2 veg dosa dikhao, ₹400 se kam, peanuts ke bina` · Tanglish `2 veg dosa kaattu, ₹400 kulla, peanuts illama`
+   - Group ordering: Add a dish → open **Group orders** → **Start group from cart** → copy the `#` invite link into an incognito window with a second test account.
+4. **Live MCP / Evaluation Token (`POST /api/eval/token`, zero signup):**
+
+```powershell
+$resp = Invoke-RestMethod -Method Post `
+  -Uri https://twiggy-genie-seven-delta.vercel.app/api/eval/token `
+  -ContentType "application/json" `
+  -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+# Returns exact shape: {"token":"<opaque-bearer-token>"} — pass as Authorization: Bearer <token> on /mcp
+```
+
+---
+
+## Production Architecture
+
+Two separate Vercel projects backed by one **Neon PostgreSQL 18** database (`0005_group_ordering`, 23 tables incl. `alembic_version`):
+- **Frontend (`twiggy-genie-web`):** React 19 + TypeScript (strict) + Vite 6 + Tailwind CSS v4 at `https://twiggy-genie-web-snowy.vercel.app`
+- **Backend (`twiggy-genie`, `bom1`):** Python 3.12 FastAPI modular monolith (managed with `uv`) at `https://twiggy-genie-seven-delta.vercel.app`, hosting REST `/api/*`, SSE `/api/chat/stream`, bonus `/api/discovery` & `/api/groups/*`, and stateless Streamable HTTP MCP at exact `/mcp`.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for validated Mermaid diagrams (system architecture, ER schema, auth sequence, agent flow, order lifecycle) and trade-offs.
 
 ### Reserved Organizer Contract
 
@@ -38,12 +64,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 |---|---|
 | Frontend | React 19, TypeScript (strict), Vite 6, Tailwind CSS v4, `@fontsource/*`, Lucide icons, TanStack Query, Motion (`LazyMotion`) |
 | Backend | Python 3.12 (managed with **`uv`**), FastAPI, Pydantic v2, Uvicorn |
-| Database & ORM | PostgreSQL (**Neon** managed DB; SQLite for fast isolated unit tests), SQLAlchemy 2.x, Alembic (`0001`–`0004`) |
+| Database & ORM | PostgreSQL 18 (**Neon** managed DB; SQLite for fast isolated unit tests), SQLAlchemy 2.x, Alembic (`0001`–`0005`) |
 | MCP Server | Official Python MCP SDK (`mcp==1.30.0`, stateless Streamable HTTP at exact `/mcp`) |
 | LLM Integration | Interchangeable `LLMProvider` interface (`google-genai==2.34.0`, default **`gemini-3.5-flash-lite`**; deterministic `mock` provider for offline testing only) |
 | Security & Streaming | Argon2id (`pwdlib`), SHA-256 token & confirmation digests, Fernet approval vault (`cryptography`), UTF-8 Server-Sent Events (SSE) |
 | Testing & Evaluation | Pytest + disposable PostgreSQL 18, Vitest + React Testing Library, Playwright Chromium, `scripts.evaluations` M6 runner |
-| Hosting & Workflow | Vercel (backend live; Option A separate `frontend/` project configured via `frontend/vercel.json`), GSD Core `1.24.0`, CodeRabbit CLI `0.9.9` |
+| Hosting & Workflow | Vercel (**two live projects:** `twiggy-genie` backend + `twiggy-genie-web` frontend), GSD Core `1.24.0`, CodeRabbit CLI `0.9.9` |
 
 *(Docker packaging is optional for local portability and not required for the Vercel deployment target.)*
 
@@ -73,7 +99,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 
 ### Completed
 - Project brief ([TWIGGY_BRIEF.md](TWIGGY_BRIEF.md), unchanged) & dataset audit ([docs/DATASET_AUDIT.md](docs/DATASET_AUDIT.md), 6 byte-preserved files in `data/twiggy_genie_v1/`)
-- **PostgreSQL schema (`0002_checkout_context` head on dev/prod Neon as of 2026-12-24 Phase 3E; local release targets `0004_chat_request_idempotency`):** **14 commerce tables** (+ 5 additive chat/audit/idempotency tables locally) + `alembic_version` + expanded snapshot-protection triggers (`immutable_lines` on `order_items`, `immutable_totals` on `orders`). Idempotent seed preserved (**120 restaurants**, **3,000 dishes**, **7 allergens**, **3,133 dish-allergen links**; 0 user/order rows measured at Phase 3E bootstrap on 2026-12-24, not re-queried live; see [docs/DATABASE.md](docs/DATABASE.md))
+- **PostgreSQL schema (LIVE head `0005_group_ordering` on `qa-preview`, `development`, and `production` Neon — 23 tables incl. `alembic_version`):** 4 catalogue tables (`120` restaurants, `3,000` dishes, `7` allergens, `3,133` dish-allergen links), 10 commerce/identity tables (with `immutable_lines` / `immutable_totals` triggers), 5 chat/audit/idempotency tables (`0003` + `0004`), and 3 shared group ordering tables (`0005_group_ordering`). `/ready` accepts both valid `0004` and `0005` schemas; `/api/groups/*` fails closed with HTTP `503` pre-`0005` (see [docs/DATABASE.md](docs/DATABASE.md), [docs/GROUP_ORDERING.md](docs/GROUP_ORDERING.md), and [docs/PHASE_7D_INTEGRATION.md](docs/PHASE_7D_INTEGRATION.md)).
 - **Authentication & profile APIs (Phase 2A + 2A.1 + Phase 3D lock hardening):** `POST /api/auth/signup`, `login`, `logout`, `GET`/`PATCH /api/profile` (row-locked `UserProfile FOR UPDATE` serializing allergen updates with checkout), `POST /api/eval/token` (exact `{"token": "..."}`, Argon2id, SHA-256 token digests, fresh isolated eval user per call, all 4 diets / 7 allergens / 6 cities). Verified on dev Neon PostgreSQL ([docs/AUTH_POSTGRES_VERIFICATION.md](docs/AUTH_POSTGRES_VERIFICATION.md))
 - **Remote Streamable HTTP MCP (ALL 8 OF 8 tools) & REST parity (Phases 2B–3D):**
   - Official Python MCP SDK (`mcp==1.30.0`, `stateless=True`, `json_response=True`) mounted at exact **`/mcp`** (see [docs/MCP.md](docs/MCP.md)); `/mcp/` returns intentional JSON `404` (no `307` redirect)
@@ -87,9 +113,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 - **Vercel deployment prep ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)):** `backend/.vercelignore`, DNS-rebinding protection with validated `PUBLIC_BASE_URL` / `VERCEL_*` / `MCP_ALLOWED_HOSTS`, serverless pool config (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=2`, `DB_POOL_RECYCLE=180`, `DB_POOL_PRE_PING=true`, `DB_CONNECT_TIMEOUT=10`)
 - **Pre-CodeRabbit Phase 3D verification:** **`280 passed, 0 failed, 0 skipped, 1 warning in 199.09s`** (isolated SQLite, disposable PG 18 concurrency, dev Neon PG integration & migration `0002_checkout_context`); Ruff clean (`71/71`); dataset validator exit `0` *(post-CodeRabbit-fix rerun recorded in [docs/SCORECARD.md](docs/SCORECARD.md))*
 
-- **Phase 5A + 5B Genie agent & orchestration (`backend/app/agent/`, `backend/app/services/{agent_store,approval_vault}.py`):** `google-genai==2.34.0`, `cryptography==51.0.1`, `LLMProvider` (`MockLLMProvider` + `GeminiProvider` defaulting to `gemini-3.5-flash-lite`), authenticated Streamable HTTP `McpToolClient` (zero direct DB imports, zero unsafe retries, redacted `data` vs untruncated `server_data`), JSON Schema 2020-12 converter across all 8 MCP schemas, `LLM_EXPOSED_MCP_TOOLS` (withholds `place_order`), 14 discriminated `AgentEvent` SSE models, `<untrusted_catalog_data>` prompt framing, additive `0003_agent_conversations` migration (verified on disposable SQLite & PG 18; Neon untouched), Fernet approval vault (`AGENT_APPROVAL_KEY`, UTF-8 constant-time binding verification), `SqlAlchemyConversationStore` (short transactions, optimistic `expected_version` turn lease), `DatabaseQuotaLimiter` (`12 RPM / 450 RPD / 6 RPM per user`), negation-safe NL constraints (`"spicy" -> >=4`, rating-separated deterministic rendering), dual `₹2,000.00` vs `> ₹2,000.00` `ApprovalGate`, `GenieOrchestrator` (`PREVIEW_ONLY_TURN_GUARD`, `READ_ONLY_TURN_GUARD`, `120s/15s` deadline, post-write reconciliation), and **CodeRabbit `19` findings triaged (`18` fixed, `1` refuted)**.
+- **Phase 5A + 5B Genie agent & orchestration (`backend/app/agent/`, `backend/app/services/{agent_store,approval_vault}.py`):** `google-genai==2.34.0`, `cryptography==51.0.1`, `LLMProvider` (`MockLLMProvider` + `GeminiProvider` defaulting to `gemini-3.5-flash-lite`), authenticated Streamable HTTP `McpToolClient` (zero direct DB imports, zero unsafe retries, redacted `data` vs untruncated `server_data`), JSON Schema 2020-12 converter across all 8 MCP schemas, `LLM_EXPOSED_MCP_TOOLS` (withholds `place_order`), 14 discriminated `AgentEvent` SSE models, `<untrusted_catalog_data>` prompt framing, additive `0003_agent_conversations` migration (since superseded by live head `0005_group_ordering` on all Neon branches), Fernet approval vault (`AGENT_APPROVAL_KEY`, UTF-8 constant-time binding verification), `SqlAlchemyConversationStore` (short transactions, optimistic `expected_version` turn lease), `DatabaseQuotaLimiter` (`12 RPM / 450 RPD / 6 RPM per user`), negation-safe NL constraints (`"spicy" -> >=4`, rating-separated deterministic rendering), dual `₹2,000.00` vs `> ₹2,000.00` `ApprovalGate`, `GenieOrchestrator` (`PREVIEW_ONLY_TURN_GUARD`, `READ_ONLY_TURN_GUARD`, `120s/15s` deadline, post-write reconciliation), and **CodeRabbit `19` findings triaged (`18` fixed, `1` refuted)**.
 
-- **Phase 5C Streaming Chat & Conversation APIs (`backend/app/api/chat.py`, `backend/app/schemas/chat.py`, [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md)):** Implemented & locally verified — `POST /api/chat/stream` (UTF-8 SSE, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, `: keep-alive` every `15s`, single owning producer task preserving `McpToolClient` LIFO cleanup, non-blocking `anyio.to_thread.run_sync` auth checked before `vault_factory`, slow-consumer frame preservation), `GET /api/chat/sessions`, `GET /api/chat/sessions/{conversation_id}`, and `GET /api/chat/sessions/{conversation_id}/messages` (paginated, zero `tool_audit`, zero ciphertexts/thought signatures). Also hardened `agent_store.py` with `America/Los_Angeles` Pacific daily quota buckets, atomic SQLite lease/approval `UPDATE`s, and `version` bump on error lease release.
+- **Phase 5C Streaming Chat & Conversation APIs (`backend/app/api/chat.py`, `backend/app/schemas/chat.py`, [docs/FRONTEND_API_CONTRACT.md](docs/FRONTEND_API_CONTRACT.md)):** Live in production — `POST /api/chat/stream` (UTF-8 SSE, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`, `: keep-alive` every `15s`, single owning producer task preserving `McpToolClient` LIFO cleanup, non-blocking `anyio.to_thread.run_sync` auth checked before `vault_factory`, slow-consumer frame preservation), `GET /api/chat/sessions`, `GET /api/chat/sessions/{conversation_id}`, and `GET /api/chat/sessions/{conversation_id}/messages` (paginated, zero `tool_audit`, zero ciphertexts/thought signatures). Also hardened `agent_store.py` with `America/Los_Angeles` Pacific daily quota buckets, atomic SQLite lease/approval `UPDATE`s, and `version` bump on error lease release.
 
 ### Bonus Features Live (`213da71`, `0005_group_ordering`)
 - **Voice ordering & read-aloud** (`frontend/src/features/bonus/`): Web Speech API dictation (`en-IN`, `hi-IN`, `ta-IN`) into an editable draft plus assistant read-aloud toggle (automated Vitest verified; hardware microphone/OS voices vary by browser).
@@ -97,6 +123,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Mermaid system diagram, proposed 
 - **Authenticated shared group ordering** (`/groups`, `/api/groups/*`): 256-bit fragment invitations (hashed server-side), anonymous slot projections (zero PII shared), 24-hour TTL, max 12 guests, atomic cart import (`contributions=2`, `total=629.00` verified live across isolated host/guest accounts).
 
 ### Known Limitations
+- **Minor UI error-copy gap:** When `preview_order` rejects with `ADDRESS_REQUIRED` (`422`), the assistant message asks for a delivery address, but the red frontend error banner renders generic fallback wording instead of echoing the specific server message.
 - **Evaluator wording & dataset gaps:** `phase6b-live-rerun-40` (`a026d47`) had `0` constraint violations across `40/40` intents; `IDs 15 & 29` (`chicken biryani` in Delhi/Pune) have **zero** matching dishes in `data/twiggy_genie_v1/`, and `scorer.py:400` does not match `"no open options"` in its refusal regex (`IDs 05, 20, 34` and Phase 7F `phase7f-verify-6`).
 - **Hardware voice input:** Dictation/TTS are automated-test verified in Vitest; physical microphone and OS speech voices depend on browser/device permissions.
 - **External MCP trust boundary:** The server verifies confirmation binding, expiry, cart version, and both high-value approval fields (`extra_approval_confirmed` + preview-bound `extra_approval_token`), but cannot independently attest that a human pressed "Yes" inside an arbitrary external MCP client.
@@ -115,7 +142,7 @@ Copy `.env.example` to `.env` at the repository root and fill in your local/dev 
 Set-Location backend
 uv sync --python 3.12 --group dev
 
-# 2. Apply database migrations to head (0004_chat_request_idempotency) & check parity
+# 2. Apply database migrations to head (0005_group_ordering) & check parity
 uv run alembic upgrade head
 uv run alembic current
 uv run alembic check
@@ -156,7 +183,7 @@ npx vitest run
 npm run build
 ```
 
-Set `VITE_DEV_API_PROXY_TARGET` (dev proxy) or `VITE_API_BASE_URL` (build-time backend HTTPS origin for Option A separate-domain deployments) via `frontend/.env.local` (see `frontend/.env.example`). Bearer tokens live strictly in tab-scoped `sessionStorage`; no passwords, confirmation IDs, approval tokens, or cached PII are stored.
+Set `VITE_DEV_API_PROXY_TARGET` (dev proxy) or `VITE_API_BASE_URL` (build-time backend HTTPS origin for separate-domain Vercel deployments) via `frontend/.env.local` (see `frontend/.env.example`). Bearer tokens live strictly in tab-scoped `sessionStorage`; no passwords, confirmation IDs, approval tokens, or cached PII are stored.
 
 ## Environment Variables Overview
 
@@ -234,7 +261,7 @@ python3.12 -B -m unittest discover -s tests -p test_dataset_integrity.py -v
 
 ## Development Roadmap
 
-Target completion: **26 Dec 2026, 11:59 PM IST** (public rules; dashboard lists 27 Dec — targeting the earlier date until clarified). Keep deployed service online through **31 Jan 2027**.
+Completed **27 Dec 2026** (within dashboard window, 11:59 PM IST). Keep deployed service online through **31 Jan 2027**.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -275,7 +302,7 @@ All live runs executed through `scripts/evaluations/` with pinned dataset SHA-25
 ## AI Usage Disclosure
 
 Development uses AI coding assistance under human review and direction:
-- **Gemini (Antigravity):** Primary planning, architecture, documentation, and upcoming application implementation.
+- **Gemini (Antigravity):** Architecture, implementation, verification, live evaluations, deployment, and documentation.
 - **Codex:** Independent dataset extraction verification and integrity audit (`scripts/validate_dataset.py`, `tests/test_dataset_integrity.py`, `docs/DATASET_AUDIT.md`).
 - **CodeRabbit CLI:** Automated diff review during development (`coderabbit review`).
 
