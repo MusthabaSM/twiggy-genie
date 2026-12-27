@@ -36,13 +36,13 @@ A separate compatibility commit updates `backend/app/db/session.py`:
 - When `alembic_version` is `0005_group_ordering`, all three group tables (`shared_orders`, `shared_order_members`, `shared_order_lines`) are additionally required (`DATABASE_SCHEMA_MISSING` if absent).
 - When `alembic_version` is `0004_chat_request_idempotency`, `/ready` returns `200` before `0005` is applied.
 
-### Recommended Safe Future Rollout Sequence (Not Executed)
+### Recommended Safe Future Rollout & Rollback Sequence (Not Executed)
 
 1. Promote and verify Phase 6B results on `main` (never deploy during active `task-6178`).
-2. Deploy the `integrate/phase7-bonus` build **before** running `0005` — `/ready` stays `200` on `0004`.
-3. Back up Neon `development` and `production`, then run `alembic upgrade 0005_group_ordering` on `qa-preview` → `development` → `production` with explicit branch IDs.
+2. Deploy the `integrate/phase7-bonus` build **before** running `0005` — `/ready` stays `200` on `0004`, while `/api/groups/*` fail closed with HTTP `503 GROUP_ORDERING_UNAVAILABLE` (via `require_group_ordering_schema`) until `0005` is applied.
+3. Verify zero-compute backup branches exist (`backup-qa-0004-20261227` / `br-super-rice-biybtqsv` for `qa-preview`; create fresh backups for `development` and `production` prior to rollout), then run `alembic upgrade 0005_group_ordering` on `qa-preview` (done in Phase 7E) → `development` → `production` with explicit project/branch IDs.
 4. Verify `/ready` returns `200` and smoke-test `/api/discovery` (voice/Hinglish/Tanglish/meal period) and `/api/groups` (create/join/import/checkout).
-5. Avoid using `/api/groups` before `0005` is migrated (group tables do not exist on `0004`).
+5. **Rollback:** Because this release accepts both valid `0004` and `0005` schemas, application rollback to an earlier `integrate/phase7-bonus` build works in place on `0005`. Rolling back to legacy `a026d47` (which only accepts `0004`) requires restoring from the pre-`0005` backup branch or deploying a `0005`-aware build.
 
 ## Local Verification Results (Zero Live LLM Calls, Zero Shared DB Writes)
 

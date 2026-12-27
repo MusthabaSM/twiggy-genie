@@ -3,12 +3,15 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Response, status
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.commerce import _run_write
 from app.core.auth import AuthenticatedUser, get_current_user
-from app.db.session import get_db
+from app.core.exceptions import AppError
+from app.db.session import REQUIRED_GROUP_TABLES, get_db
 from app.schemas.group_order import (
     CreatedGroup,
     GroupInvite,
@@ -26,8 +29,38 @@ def private_response(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
+def require_group_ordering_schema(db: Annotated[Session, Depends(get_db)]) -> None:
+    """Fail closed with HTTP 503 if group ordering endpoints run before migration 0005."""
+    try:
+        conn = db.connection()
+        tables = set(inspect(conn).get_table_names())
+        if not REQUIRED_GROUP_TABLES.issubset(tables) or "alembic_version" not in tables:
+            raise AppError(
+                code="GROUP_ORDERING_UNAVAILABLE",
+                message="Group ordering is unavailable until database migration 0005 is applied.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        revs = {
+            str(r) for r in conn.execute(text("SELECT version_num FROM alembic_version")).scalars()
+        }
+        if revs != {"0005_group_ordering"}:
+            raise AppError(
+                code="GROUP_ORDERING_UNAVAILABLE",
+                message="Group ordering is unavailable until database migration 0005 is applied.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+    except SQLAlchemyError as exc:
+        raise AppError(
+            code="GROUP_ORDERING_UNAVAILABLE",
+            message="Group ordering is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from exc
+
+
 router = APIRouter(
-    prefix="/api/groups", tags=["group ordering"], dependencies=[Depends(private_response)]
+    prefix="/api/groups",
+    tags=["group ordering"],
+    dependencies=[Depends(private_response), Depends(require_group_ordering_schema)],
 )
 Actor = Annotated[AuthenticatedUser, Depends(get_current_user)]
 Database = Annotated[Session, Depends(get_db)]

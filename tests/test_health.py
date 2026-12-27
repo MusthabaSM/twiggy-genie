@@ -300,6 +300,40 @@ def test_check_database_readiness_accepts_0004_and_0005_compatibly() -> None:
         test_engine.dispose()
 
 
+def test_group_endpoints_fail_closed_on_0004_schema(client: TestClient, monkeypatch) -> None:
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.auth import AuthenticatedUser, get_current_user
+
+    eng_0004 = create_db_engine("sqlite:///:memory:")
+    try:
+        with eng_0004.begin() as conn:
+            conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL)"))
+            conn.execute(
+                text("INSERT INTO alembic_version VALUES ('0004_chat_request_idempotency')")
+            )
+        factory = sessionmaker(bind=eng_0004, autoflush=False, expire_on_commit=False)
+
+        def _override_db():
+            with factory() as s:
+                yield s
+
+        from uuid import uuid4
+
+        app = create_app()
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            user_id=uuid4(), email="u@example.com", is_eval=True, token_id=uuid4()
+        )
+        local = TestClient(app, raise_server_exceptions=False)
+        for method, path in (("GET", "/api/groups"), ("POST", "/api/groups")):
+            resp = local.request(method, path)
+            assert resp.status_code == 503
+            assert resp.json()["error"]["code"] == "GROUP_ORDERING_UNAVAILABLE"
+    finally:
+        eng_0004.dispose()
+
+
 def test_ready_endpoint_wires_check_config_true_in_production(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
