@@ -232,13 +232,23 @@ def _parse_order_placed_at(raw: Any) -> datetime | None:
     return None
 
 
-def _format_empty_search_message(
+_USER_ALLERGEN_MENTIONS: tuple[tuple[str, str], ...] = (
+    ("tree_nut", r"\b(?:tree[\s_-]*nuts?|almonds?|cashews?|walnuts?|pistachios?)\b"),
+    ("peanut", r"\b(?:peanuts?|groundnuts?)\b"),
+    ("dairy", r"\b(?:dairy|milk|lactose|butter|ghee|paneer|cheese|cream)\b"),
+    ("gluten", r"\b(?:gluten|wheat)\b"),
+    ("soy", r"\b(?:soy|soya)\b"),
+    ("egg", r"\b(?:eggs?)\b"),
+    ("shellfish", r"\b(?:shellfish|shrimp|prawns?|crab|lobster)\b"),
+)
+
+
+def _active_filter_parts(
     constraints: dict[str, Any],
     *,
     cuisine: str | None = None,
     quantity: int | None = None,
-) -> str:
-    """Build an honest empty-search explanation naming active filters and asking how to proceed."""
+) -> list[str]:
     parts: list[str] = []
     if quantity is not None and quantity > 1:
         parts.append(f"{quantity} portions")
@@ -259,11 +269,34 @@ def _format_empty_search_message(
         parts.append(f"min spice {constraints['min_spice_level']}/5")
     if constraints.get("max_spice_level") is not None:
         parts.append(f"max spice {constraints['max_spice_level']}/5")
+    return parts
+
+
+def _format_empty_search_message(
+    constraints: dict[str, Any],
+    *,
+    cuisine: str | None = None,
+    quantity: int | None = None,
+) -> str:
+    """Build an honest empty-search explanation naming active filters and asking how to proceed."""
+    parts = _active_filter_parts(constraints, cuisine=cuisine, quantity=quantity)
     summary = f" ({', '.join(parts)})" if parts else ""
     return (
         f"No open options matched all of your active constraints{summary}. "
         "Would you like to adjust your budget, quantity, cuisine, or other preferences?"
     )
+
+
+def _conflicting_allergens_in_message(
+    user_message: str,
+    constraints: dict[str, Any],
+) -> list[str]:
+    """Return active excluded allergen codes explicitly referenced in the user's request."""
+    excl = {str(a).strip().lower() for a in (constraints.get("exclude_allergens") or []) if a}
+    if not excl:
+        return []
+    low = (user_message or "").lower()
+    return [code for code, pat in _USER_ALLERGEN_MENTIONS if code in excl and re.search(pat, low)]
 
 
 def _format_order_choice_lines(orders: list[dict[str, Any]]) -> str:
@@ -4084,6 +4117,9 @@ class GenieOrchestrator:
                 # Append deterministic factual lines when search ran (guarantees exact IDs,
                 # restaurant_rating vs dish_rating, and duplicate dish names — Issues B & C).
                 if last_options is not None and not pending_approval:
+                    conflicting_alg = _conflicting_allergens_in_message(
+                        cleaned_message, constraints
+                    )
                     if not last_options:
                         empty_msg = _format_empty_search_message(
                             constraints,
@@ -4099,19 +4135,52 @@ class GenieOrchestrator:
                             )
                             final_text = empty_msg
                             conversational_summary = empty_msg
-                        elif "?" not in final_text:
-                            adjust_prompt = (
-                                " Would you like to adjust your budget, quantity, cuisine, "
-                                "or other preferences?"
-                            )
-                            yield TextDeltaEvent(
-                                conversation_id=snapshot.id,
-                                turn_id=turn_id,
-                                seq=next_seq(),
-                                text=adjust_prompt,
-                            )
-                            final_text += adjust_prompt
+                        else:
+                            extra_notes: list[str] = []
+                            if (
+                                search_turn_qty is not None
+                                and search_turn_qty > 1
+                                and str(search_turn_qty) not in final_text
+                            ):
+                                parts = _active_filter_parts(
+                                    constraints,
+                                    cuisine=delta.cuisine,
+                                    quantity=search_turn_qty,
+                                )
+                                extra_notes.append(f" Active filters: {', '.join(parts)}.")
+                            if conflicting_alg and not any(
+                                a in final_text.lower() for a in conflicting_alg
+                            ):
+                                alg_lbl = ", ".join(conflicting_alg)
+                                extra_notes.append(
+                                    f" Excluded by your allergen profile: {alg_lbl}."
+                                )
+                            if "?" not in final_text:
+                                extra_notes.append(
+                                    " Would you like to adjust your budget, quantity, cuisine, "
+                                    "or other preferences?"
+                                )
+                            if extra_notes:
+                                suffix_empty = "".join(extra_notes)
+                                yield TextDeltaEvent(
+                                    conversation_id=snapshot.id,
+                                    turn_id=turn_id,
+                                    seq=next_seq(),
+                                    text=suffix_empty,
+                                )
+                                final_text += suffix_empty
                     else:
+                        alg_note = ""
+                        if conflicting_alg and (
+                            not any(a in final_text.lower() for a in conflicting_alg)
+                            or "instead" not in final_text.lower()
+                            and "alternativ" not in final_text.lower()
+                        ):
+                            alg_lbl = ", ".join(conflicting_alg)
+                            alg_note = (
+                                f"\n\nNote: your active allergen exclusions include {alg_lbl}, "
+                                "so these are compatible alternatives instead."
+                            )
                         rec_summary = next(
                             (
                                 str(r["summary_text"])
@@ -4128,6 +4197,7 @@ class GenieOrchestrator:
                         if not final_text:
                             block_with_prompt = (
                                 factual_block
+                                + alg_note
                                 + "\n\nWhich of these options would you like to add to your cart?"
                             )
                             yield TextDeltaEvent(
@@ -4142,7 +4212,7 @@ class GenieOrchestrator:
                             or str(o["restaurant_rating"]) not in final_text
                             for o in last_options[:10]
                         ):
-                            suffix = "\n\nVerified options:\n" + factual_block
+                            suffix = "\n\nVerified options:\n" + factual_block + alg_note
                             if "?" not in final_text:
                                 suffix += (
                                     "\n\nWhich of these options would you like to add to your cart?"
@@ -4154,9 +4224,11 @@ class GenieOrchestrator:
                                 text=suffix,
                             )
                             final_text += suffix
-                        elif "?" not in final_text:
-                            sel_prompt = (
+                        elif alg_note or "?" not in final_text:
+                            sel_prompt = alg_note + (
                                 "\n\nWhich of these options would you like to add to your cart?"
+                                if "?" not in final_text
+                                else ""
                             )
                             yield TextDeltaEvent(
                                 conversation_id=snapshot.id,
