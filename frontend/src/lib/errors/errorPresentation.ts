@@ -528,6 +528,35 @@ export function presentError(input: ErrorMetaInput): PresentedError {
     };
   }
 
+  if (code === 'ADDRESS_REQUIRED') {
+    if (!input.isHistorical) {
+      actions.push({ kind: 'review_preferences', label: 'Add address' });
+    }
+    return {
+      category: 'service_unavailable',
+      tone: 'warning',
+      title: 'Delivery address needed',
+      summary:
+        'Provide a delivery address or save one in Preferences before previewing your order.',
+      actions,
+      technicalCode: code,
+      technicalDetails,
+    };
+  }
+
+  if (code === 'TOOL_STEP_LIMIT_EXCEEDED') {
+    return {
+      category: 'service_unavailable',
+      tone: 'warning',
+      title: 'Could not finish that step',
+      summary:
+        'That request was too ambiguous to complete safely. Please clarify whether you want to view, add, or search for a dish.',
+      actions,
+      technicalCode: code,
+      technicalDetails,
+    };
+  }
+
   if (!input.isHistorical && input.retryable) {
     actions.push({ kind: 'retry_safely', label: 'Try again' });
   }

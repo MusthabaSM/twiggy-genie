@@ -195,6 +195,19 @@ def _friendly_status_label(status_code: str | None) -> str:
     return _FRIENDLY_ORDER_STATUS.get(key, key.replace("_", " ").lower() or "in progress")
 
 
+_AMBIGUOUS_ORDINAL_TYPO_RE = re.compile(
+    r"^\s*(?:at|ad|an|ah|in|on|of|to)\s+"
+    r"(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)"
+    r"(?:\s+(?:one|option|dish))?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_ambiguous_ordinal_typo(text: str) -> bool:
+    """Detect typo/ambiguous leading-preposition ordinal phrases like 'at the first one'."""
+    return bool(_AMBIGUOUS_ORDINAL_TYPO_RE.fullmatch(text or ""))
+
+
 def _is_generic_title(value: str | None) -> bool:
     if not value or not value.strip():
         return True
@@ -2252,6 +2265,11 @@ class GenieOrchestrator:
                             "effective_budget": (ls_raw or {}).get("effective_budget"),
                         }
                         if ls_struct is not None:
+                            ui_recommendations = [
+                                rec
+                                for rec in ui_recommendations
+                                if rec.get("kind") != "search_results"
+                            ]
                             ui_recommendations.append(ls_struct)
                             if len(ui_recommendations) > 4:
                                 del ui_recommendations[:-4]
@@ -3121,6 +3139,60 @@ class GenieOrchestrator:
                     cleaned_message, {"exclude_allergens": allergen_exclusions}
                 )
 
+                # Ambiguous typo / leading-preposition ordinal (e.g., "at the first one"):
+                # clarify safely instead of guessing, mutating, or burning a model call.
+                prev_opts_pre = list((display_context or {}).get("options") or [])
+                if _is_ambiguous_ordinal_typo(cleaned_message):
+                    resolved_pre, _ = (
+                        resolve_option_reference(cleaned_message, prev_opts_pre)
+                        if prev_opts_pre
+                        else (None, [])
+                    )
+                    if resolved_pre is not None:
+                        cand_ids = [str(resolved_pre["dish_id"])]
+                        question = (
+                            f"I wasn't sure what you'd like to do with "
+                            f"{resolved_pre['dish_name']} from {resolved_pre['restaurant_name']} "
+                            f"(₹{resolved_pre['estimated_total']}). "
+                            "Would you like to add it to your cart or view its details?"
+                        )
+                        state = "AWAITING_SELECTION"
+                    else:
+                        cand_ids = [str(o["dish_id"]) for o in prev_opts_pre[:5]]
+                        question = (
+                            "I didn't catch which action you wanted for the first option. "
+                            "Could you tell me the dish you'd like to search for, view, or add?"
+                        )
+                        state = "AWAITING_CLARIFICATION"
+                    clar = PendingClarification(
+                        question=question,
+                        reason="missing_selection" if resolved_pre is None else "other",
+                        candidate_ids=cand_ids,
+                    )
+                    pending_clarification = clar.model_dump(mode="json")
+                    yield ClarificationRequiredEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        clarification=clar,
+                    )
+                    yield TextDeltaEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        text=question,
+                    )
+                    await save_turn(question)
+                    yield DoneEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        state=state,
+                        total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                        tool_calls_count=tool_calls_ok + tool_calls_fail,
+                    )
+                    return
+
                 # Step E: LLM-driven multi-step tool loop (place_order strictly withheld!).
                 all_tools = await mcp.list_tools()
                 exposed_tools = [t for t in all_tools if t.name in LLM_EXPOSED_MCP_TOOLS]
@@ -3963,7 +4035,7 @@ class GenieOrchestrator:
                                     f"{base_sum} {menu_eta_filtered_note}".strip()
                                 )
                         if structured_data is not None:
-                            if search_view is not None and not search_view["options"]:
+                            if search_view is not None:
                                 ui_recommendations = [
                                     rec
                                     for rec in ui_recommendations

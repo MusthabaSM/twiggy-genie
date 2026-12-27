@@ -325,24 +325,50 @@ def extract_constraints(text: str) -> ExtractedConstraints:
         out.min_spice_level = val
         out.max_spice_level = val
 
-    # Qualitative spice vocabulary with strict negation-first handling.
+    # Qualitative spice vocabulary, negation-first (EN / TA / Tanglish / Hinglish).
     if num_min_m is None and num_max_m is None and num_eq_m is None:
         if re.search(
-            r"\b(?:not\s+(?:too\s+)?spicy|non[\s-]*spicy|no\s+spice|spice[\s-]*free)\b", low
+            r"\b(?:not\s+(?:too\s+)?spicy|non[\s-]*spicy|no\s+spice|spice[\s-]*free|"
+            r"zyada\s+teekha\s+nahi|teekha\s+nahi|mirch\s+nahi|"
+            r"romba\s+kaaram\s+vend?am|kaaram\s+vend?am|kaaram\s+illama)\b",
+            low,
+        ) or re.search(
+            r"(?:காரம்\s*(?:வேண்டாம்|வேணாம்|இல்லாமல்|இல்லாத)|காரமே\s*(?:வேண்டாம்|வேணாம்))",
+            low,
         ):
             out.max_spice_level = 1
-        elif re.search(r"\bless\s+spicy\b", low):
+        elif re.search(
+            r"\b(?:less\s+spicy|kam\s+teekha|thoda\s+kam\s+teekha|"
+            r"kaaram\s+kammi(?:ya)?|kammi\s+kaaram|karam\s+kammi(?:ya)?)\b",
+            low,
+        ) or re.search(
+            r"(?:காரம்\s*(?:குறைவாக|குறைவான|கம்மியா|கம்மி)|குறைந்த\s*காரம்)",
+            low,
+        ):
             # Resolve strict upper bound (< original_dish.spice_level) in orchestrator.
             out.less_spicy_relative = True
-        elif re.search(r"\bmild(?:ly\s+spicy)?\b", low):
+        elif re.search(r"\bmild(?:ly\s+spicy)?\b", low) or re.search(
+            r"(?:லேசான\s*காரம்|மிதமான\s*காரமற்ற)", low
+        ):
             out.max_spice_level = 2
-        elif re.search(r"\b(?:medium\s+spicy?|moderately\s+spicy)\b", low):
+        elif re.search(r"\b(?:medium\s+spicy?|moderately\s+spicy)\b", low) or re.search(
+            r"(?:மிதமான\s*காரம்|நடுத்தர\s*காரம்)", low
+        ):
             out.min_spice_level = 2
             out.max_spice_level = 3
         elif re.search(r"\b(?:very|extra|super|extremely)\s+spicy\b", low):
             out.min_spice_level = 5
-        elif re.search(r"\bspicy\b", low):
-            # Issue A fix: generic benchmark interpretation of "spicy" is >= 4.
+        elif re.search(
+            r"\b(?:highly\s+spicy|spicy|romba\s+kaaram|romba\s+karam|"
+            r"adhigama?\s+kaaram|kaaram\s+adhigama?|karam\s+adhigama?|"
+            r"zyada\s+teekha|bahut\s+teekha|teekha|tikha|kaaram|karam)\b",
+            low,
+        ) or re.search(
+            r"(?:காரம்\s*(?:அதிகமாக|அதிகமான|அதிகம்)|அதிக\s*காரம்|"
+            r"ரொம்ப\s*காரம்|மிகவும்\s*காரம்|காரசாரமான|காரமான|காரமா|காரம்)",
+            low,
+        ):
+            # Issue A fix: benchmark interpretation of "spicy" / high TA/Tanglish/Hinglish is >= 4.
             out.min_spice_level = 4
 
     # Explicit conflict detection on spice bounds.
@@ -669,9 +695,11 @@ def is_search_only_intent(text: str) -> bool:
     return bool(
         re.search(
             r"\b(?:find|search|show|suggest|recommend|browse|looking\s+for|anything|"
-            r"options?|menu|hungry|under|spicy|veg|jain|cheaper|faster)\b",
+            r"options?|menu|hungry|under|spicy|veg|jain|cheaper|faster|"
+            r"dikhao|kaattu|teekha|kaaram|karam)\b",
             low,
         )
+        or re.search(r"(?:சஜஸ்ட்|காட்டு|பரிந்துரை|காரம்|காரமான)", low)
     )
 
 

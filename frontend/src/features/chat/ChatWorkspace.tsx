@@ -938,7 +938,7 @@ export function ChatWorkspace({
               const priorRecs = m.recommendations ?? [];
               const nextRecs = result
                 ? [
-                    ...(result.kind === 'search_results' && result.restaurants.length === 0
+                    ...(result.kind === 'search_results'
                       ? priorRecs.filter((entry) => entry.kind !== 'search_results')
                       : priorRecs),
                     result,
@@ -1540,7 +1540,7 @@ export function ChatWorkspace({
               </div>
             )}
 
-            {messages.map((msg) => {
+            {messages.map((msg, idx) => {
               if (msg.role === 'user') {
                 return (
                   <div key={msg.id} className="flex justify-end">
@@ -1634,7 +1634,13 @@ export function ChatWorkspace({
                           className="h-3.5 w-3.5 animate-spin text-brand-500"
                           aria-hidden="true"
                         />
-                        <span>Finding the best match…</span>
+                        <span>
+                          {/\b(?:preview|review)\b/i.test(messages[idx - 1]?.content ?? '')
+                            ? 'Reviewing your order…'
+                            : /\b(?:add|cart)\b/i.test(messages[idx - 1]?.content ?? '')
+                              ? 'Updating your cart…'
+                              : 'Finding the best match…'}
+                        </span>
                       </div>
                     ) : null}
 

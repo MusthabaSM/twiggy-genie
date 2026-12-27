@@ -696,9 +696,16 @@ export function RecommendationList({
   isHistorical?: boolean;
 }) {
   if (dataList.length === 0) return null;
+  let lastSearchIdx = -1;
+  for (let i = 0; i < dataList.length; i += 1) {
+    if (dataList[i]?.kind === 'search_results') lastSearchIdx = i;
+  }
+  const visibleEntries = dataList.filter(
+    (entry, idx) => entry.kind !== 'search_results' || idx === lastSearchIdx,
+  );
   return (
     <div className="mt-2.5 space-y-3">
-      {dataList.map((entry, idx) =>
+      {visibleEntries.map((entry, idx) =>
         entry.kind === 'search_results' ? (
           <SearchResultsView
             key={`search-${idx}-${entry.city}`}
