@@ -43,6 +43,7 @@ from app.agent.constraints import (
     is_remove_referenced_intent,
     is_reset_intent,
     is_track_intent,
+    is_vague_discovery_intent,
     merge_constraints,
     parse_remove_target,
     render_options_deterministically,
@@ -229,6 +230,40 @@ def _parse_order_placed_at(raw: Any) -> datetime | None:
         parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
         return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     return None
+
+
+def _format_empty_search_message(
+    constraints: dict[str, Any],
+    *,
+    cuisine: str | None = None,
+    quantity: int | None = None,
+) -> str:
+    """Build an honest empty-search explanation naming active filters and asking how to proceed."""
+    parts: list[str] = []
+    if quantity is not None and quantity > 1:
+        parts.append(f"{quantity} portions")
+    if cuisine:
+        parts.append(f"cuisine {cuisine}")
+    if constraints.get("city"):
+        parts.append(f"in {constraints['city']}")
+    if constraints.get("diet"):
+        parts.append(str(constraints["diet"]))
+    excl = list(constraints.get("exclude_allergens") or [])
+    if excl:
+        parts.append("excluding " + ", ".join(str(a) for a in excl))
+    if constraints.get("budget") not in (None, ""):
+        parts.append(f"budget ₹{constraints['budget']}")
+    if constraints.get("max_eta_minutes") is not None:
+        parts.append(f"max ETA {constraints['max_eta_minutes']} min")
+    if constraints.get("min_spice_level") is not None:
+        parts.append(f"min spice {constraints['min_spice_level']}/5")
+    if constraints.get("max_spice_level") is not None:
+        parts.append(f"max spice {constraints['max_spice_level']}/5")
+    summary = f" ({', '.join(parts)})" if parts else ""
+    return (
+        f"No open options matched all of your active constraints{summary}. "
+        "Would you like to adjust your budget, quantity, cuisine, or other preferences?"
+    )
 
 
 def _format_order_choice_lines(orders: list[dict[str, Any]]) -> str:
@@ -2966,6 +3001,53 @@ class GenieOrchestrator:
                     )
                     return
 
+                # Step E: Ask directly on underspecified browse phrases (avoid random search dumps).
+                prev_opts_pre = list((display_context or {}).get("options") or [])
+                if is_vague_discovery_intent(
+                    cleaned_message,
+                    delta=delta,
+                    has_prior_options=bool(prev_opts_pre),
+                ):
+                    question = (
+                        "What kind of food are you craving — any preferred cuisine, dish, "
+                        "spice level, or budget?"
+                    )
+                    clar = PendingClarification(question=question, reason="other")
+                    pending_clarification = clar.model_dump(mode="json")
+                    state = "AWAITING_CLARIFICATION"
+                    yield ClarificationRequiredEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        clarification=clar,
+                    )
+                    yield TextDeltaEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        text=question,
+                    )
+                    await save_turn(question)
+                    yield DoneEvent(
+                        conversation_id=snapshot.id,
+                        turn_id=turn_id,
+                        seq=next_seq(),
+                        state=state,
+                        total_latency_ms=round((time.perf_counter() - turn_started) * 1000),
+                        tool_calls_count=tool_calls_ok + tool_calls_fail,
+                    )
+                    return
+
+                search_turn_qty = (
+                    delta.quantity
+                    if (
+                        delta.quantity is not None
+                        and 1 <= delta.quantity <= 50
+                        and len(re.findall(r"\bd\d{4}\b", cleaned_message, re.I)) <= 1
+                    )
+                    else None
+                )
+
                 # Step E: LLM-driven multi-step tool loop (place_order strictly withheld!).
                 all_tools = await mcp.list_tools()
                 exposed_tools = [t for t in all_tools if t.name in LLM_EXPOSED_MCP_TOOLS]
@@ -3551,6 +3633,14 @@ class GenieOrchestrator:
                                     is_menu=(call.name == "get_menu"),
                                     allow_constraint_change=perms.allow_constraint_change,
                                     user_budget=user_budget_override,
+                                    turn_quantity=(
+                                        search_turn_qty
+                                        if call.name == "search_restaurants"
+                                        else None
+                                    ),
+                                    turn_cuisine=(
+                                        delta.cuisine if call.name == "search_restaurants" else None
+                                    ),
                                 )
                             except ValueError as exc:
                                 err_msg = str(exc)
@@ -3994,40 +4084,87 @@ class GenieOrchestrator:
                 # Append deterministic factual lines when search ran (guarantees exact IDs,
                 # restaurant_rating vs dish_rating, and duplicate dish names — Issues B & C).
                 if last_options is not None and not pending_approval:
-                    rec_summary = next(
-                        (
-                            str(r["summary_text"])
-                            for r in reversed(ui_recommendations)
-                            if r.get("kind") == "search_results" and r.get("summary_text")
-                        ),
-                        None,
-                    )
-                    if not conversational_summary or re.search(
-                        r"\[(?:D\d{4}|R\d{3})\]|\b(?:D\d{4}|R\d{3})\b", conversational_summary
-                    ):
-                        conversational_summary = rec_summary
-                    factual_block = render_options_deterministically(last_options)
-                    if not final_text:
-                        yield TextDeltaEvent(
-                            conversation_id=snapshot.id,
-                            turn_id=turn_id,
-                            seq=next_seq(),
-                            text=factual_block,
+                    if not last_options:
+                        empty_msg = _format_empty_search_message(
+                            constraints,
+                            cuisine=delta.cuisine,
+                            quantity=search_turn_qty,
                         )
-                        final_text = factual_block
-                    elif any(
-                        str(o["dish_id"]) not in final_text
-                        or str(o["restaurant_rating"]) not in final_text
-                        for o in last_options[:10]
-                    ):
-                        suffix = "\n\nVerified options:\n" + factual_block
-                        yield TextDeltaEvent(
-                            conversation_id=snapshot.id,
-                            turn_id=turn_id,
-                            seq=next_seq(),
-                            text=suffix,
+                        if not final_text:
+                            yield TextDeltaEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                text=empty_msg,
+                            )
+                            final_text = empty_msg
+                            conversational_summary = empty_msg
+                        elif "?" not in final_text:
+                            adjust_prompt = (
+                                " Would you like to adjust your budget, quantity, cuisine, "
+                                "or other preferences?"
+                            )
+                            yield TextDeltaEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                text=adjust_prompt,
+                            )
+                            final_text += adjust_prompt
+                    else:
+                        rec_summary = next(
+                            (
+                                str(r["summary_text"])
+                                for r in reversed(ui_recommendations)
+                                if r.get("kind") == "search_results" and r.get("summary_text")
+                            ),
+                            None,
                         )
-                        final_text += suffix
+                        if not conversational_summary or re.search(
+                            r"\[(?:D\d{4}|R\d{3})\]|\b(?:D\d{4}|R\d{3})\b", conversational_summary
+                        ):
+                            conversational_summary = rec_summary
+                        factual_block = render_options_deterministically(last_options)
+                        if not final_text:
+                            block_with_prompt = (
+                                factual_block
+                                + "\n\nWhich of these options would you like to add to your cart?"
+                            )
+                            yield TextDeltaEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                text=block_with_prompt,
+                            )
+                            final_text = block_with_prompt
+                        elif any(
+                            str(o["dish_id"]) not in final_text
+                            or str(o["restaurant_rating"]) not in final_text
+                            for o in last_options[:10]
+                        ):
+                            suffix = "\n\nVerified options:\n" + factual_block
+                            if "?" not in final_text:
+                                suffix += (
+                                    "\n\nWhich of these options would you like to add to your cart?"
+                                )
+                            yield TextDeltaEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                text=suffix,
+                            )
+                            final_text += suffix
+                        elif "?" not in final_text:
+                            sel_prompt = (
+                                "\n\nWhich of these options would you like to add to your cart?"
+                            )
+                            yield TextDeltaEvent(
+                                conversation_id=snapshot.id,
+                                turn_id=turn_id,
+                                seq=next_seq(),
+                                text=sel_prompt,
+                            )
+                            final_text += sel_prompt
 
                 elif (
                     last_options is None

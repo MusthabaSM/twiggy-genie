@@ -41,6 +41,7 @@ import { WelcomeWorkspace } from './WelcomeWorkspace';
 interface OutletContextValue {
   openCartDrawer?: () => void;
   onRecoveryBlockChange?: (blocked: boolean) => void;
+  onStreamingChange?: (streaming: boolean) => void;
 }
 
 interface ChatTurnMessage {
@@ -467,10 +468,18 @@ export function ChatWorkspace({
     setCheckoutConvId(activeConversationId);
   }, [activeConversationId, setCheckoutConvId]);
 
+  const onRecoveryBlockChange = outletCtx?.onRecoveryBlockChange;
+  const onStreamingChange = outletCtx?.onStreamingChange;
+
   useEffect(() => {
-    outletCtx?.onRecoveryBlockChange?.(reconciliationRequired);
-    return () => outletCtx?.onRecoveryBlockChange?.(false);
-  }, [outletCtx, reconciliationRequired]);
+    onRecoveryBlockChange?.(reconciliationRequired);
+    return () => onRecoveryBlockChange?.(false);
+  }, [onRecoveryBlockChange, reconciliationRequired]);
+
+  useEffect(() => {
+    onStreamingChange?.(isStreaming);
+    return () => onStreamingChange?.(false);
+  }, [onStreamingChange, isStreaming]);
 
   // Respond to explicit "New conversation" or logout cleanup without clearing server cart.
   useEffect(() => {

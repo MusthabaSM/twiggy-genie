@@ -28,6 +28,15 @@ _ALLERGEN_PATTERNS: tuple[tuple[str, str], ...] = (
     ("egg", r"\b(?:eggs?)\b"),
     ("shellfish", r"\b(?:shellfish|shrimp|prawns?|crab|lobster)\b"),
 )
+# Unambiguous catalogue cuisines that must not be silently dropped during search broadening.
+_CUISINE_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("Desserts", r"\bdesserts?\b"),
+    ("Chinese", r"\bchinese\b"),
+    ("South Indian", r"\bsouth[\s-]+indian\b"),
+    ("North Indian", r"\bnorth[\s-]+indian\b"),
+    ("Seafood", r"\bsea[\s-]*food\b"),
+    ("Street Food", r"\bstreet[\s-]+food\b"),
+)
 _WORD_NUMBERS: dict[str, int] = {
     "one": 1,
     "a": 1,
@@ -199,6 +208,17 @@ def extract_constraints(text: str) -> ExtractedConstraints:
             ) and code not in out.exclude_allergens:
                 out.exclude_allergens.append(code)
 
+    # Explicit cuisine category matching (skip negated mentions and multi-cuisine "or" lists).
+    cuisine_scan = re.sub(
+        r"\b(?:no|not|without|avoid|exclude|skip|never|except)\s+"
+        r"(?:desserts?|chinese|south[\s-]+indian|north[\s-]+indian|sea[\s-]*food|street[\s-]+food)\b",
+        " ",
+        low,
+    )
+    matched_cuisines = [name for name, pat in _CUISINE_PATTERNS if re.search(pat, cuisine_scan)]
+    if len(matched_cuisines) == 1:
+        out.cuisine = matched_cuisines[0]
+
     # Budget extraction using exact Decimal semantics (never misparse ETA/distance units!).
     _non_money_unit = (
         r"(?!\s*(?:min(?:ute)?s?|hrs?|hours?|secs?|seconds?|km|dishes?|items?|portions?))"
@@ -333,17 +353,24 @@ def extract_constraints(text: str) -> ExtractedConstraints:
     ):
         out.conflicts.append("Minimum spice level exceeds maximum spice level.")
 
-    # Quantity phrases (never capture currency-prefixed budget values like "set budget to ₹200").
+    # Quantity phrases (never capture currency-prefixed budget values or time/distance units).
     qty_m = re.search(
         r"\b(?:make\s+it|(?:change|update|set)\s+(?:the\s+)?quantity\s+to|"
         r"set\s+it\s+to|add|want|order|quantity(?:\s+to|\s+of)?)\s+"
         r"(?!(?:₹|rs\.?|inr)\s*\d)"
-        r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+        r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
+        r"(?!\s*(?:min(?:ute)?s?|hrs?|hours?|secs?|seconds?|km|₹|rs\.?|inr))"
+        r"|\bfor\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
+        r"(?!\s*(?:min(?:ute)?s?|hrs?|hours?|secs?|seconds?|km|₹|rs\.?|inr))"
+        r"|\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+        r"(?:portions?|plates?|bowls?|servings?)\b",
         low,
     )
     if qty_m:
-        raw_q = qty_m.group(1)
-        out.quantity = int(raw_q) if raw_q.isdigit() else _WORD_NUMBERS.get(raw_q)
+        raw_q = qty_m.group(1) or qty_m.group(2) or qty_m.group(3)
+        parsed_q = int(raw_q) if raw_q.isdigit() else _WORD_NUMBERS.get(raw_q)
+        if parsed_q is not None and 1 <= parsed_q <= 50:
+            out.quantity = parsed_q
 
     return out
 
@@ -442,11 +469,14 @@ def enforce_effective_constraints(
     is_menu: bool = False,
     allow_constraint_change: bool = False,
     user_budget: Decimal | None = None,
+    turn_quantity: int | None = None,
+    turn_cuisine: str | None = None,
 ) -> dict[str, Any]:
     """Enforce active constraints across search_restaurants, get_menu, add_to_cart & preview_order.
 
     Model-generated arguments can tighten restrictions but never relax active budget, ETA, diet,
-    allergen exclusions, city, or open_only. Raises ValueError on malformed numeric arguments.
+    allergen exclusions, city, open_only, explicit turn quantity, or explicit turn cuisine.
+    Raises ValueError on malformed numeric arguments.
     Projects only schema-supported fields (e.g. MenuInput forbids max_eta_minutes).
     """
     out = dict(tool_args or {})
@@ -454,6 +484,10 @@ def enforce_effective_constraints(
         out["open_only"] = True
         if active.get("city"):
             out["city"] = active["city"]
+        if turn_quantity is not None and 1 <= turn_quantity <= 50:
+            out["quantity"] = turn_quantity
+        if turn_cuisine is not None:
+            out["cuisine"] = turn_cuisine
     elif not allow_constraint_change and out.get("reset_order_constraints"):
         out["reset_order_constraints"] = False
 
@@ -638,6 +672,47 @@ def is_search_only_intent(text: str) -> bool:
             low,
         )
     )
+
+
+_VAGUE_DISCOVERY_RE = re.compile(
+    r"^(?:(?:show|give|find|get|suggest|recommend)(?:\s+me)?\s+)?"
+    r"(?:(?:something|anything)\s+(?:nice|good|tasty|yummy|delicious|different|new)"
+    r"|surprise\s+me|what\s+should\s+i\s+(?:eat|order)"
+    r"|recommend\s+something|i(?:'m|\s+am)\s+hungry|feed\s+me|pick\s+something)"
+    r"[\s.!]*$",
+    re.IGNORECASE,
+)
+
+
+def is_vague_discovery_intent(
+    text: str,
+    *,
+    delta: ExtractedConstraints,
+    has_prior_options: bool = False,
+) -> bool:
+    """True when a discovery message specifies no dish, cuisine, budget, spice, ETA, or filter."""
+    if has_prior_options:
+        return False
+    cleaned = normalize_for_intent(text)
+    if not cleaned or "?" in cleaned or re.search(r"\b(?:d\d{4}|r\d{3})\b", cleaned, re.I):
+        return False
+    if any(
+        (
+            delta.city,
+            delta.diet,
+            delta.exclude_allergens,
+            delta.budget is not None,
+            delta.max_eta_minutes is not None,
+            delta.min_spice_level is not None,
+            delta.max_spice_level is not None,
+            delta.less_spicy_relative,
+            delta.min_rating is not None,
+            delta.cuisine,
+            delta.quantity is not None,
+        )
+    ):
+        return False
+    return _VAGUE_DISCOVERY_RE.fullmatch(cleaned) is not None
 
 
 def is_preview_only_intent(text: str) -> bool:

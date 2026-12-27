@@ -80,6 +80,7 @@ function AppShellInner({ onNewConversation }: AppShellProps) {
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [chatBlockedForRecovery, setChatBlockedForRecovery] = useState(false);
+  const [chatStreaming, setChatStreaming] = useState(false);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false,
   );
@@ -142,7 +143,7 @@ function AppShellInner({ onNewConversation }: AppShellProps) {
     pendingDishIds,
     clearing: cartClearing,
     isMutating: cartMutating || checkoutSubmitting,
-    reviewDisabled: chatBlockedForRecovery || Boolean(uncertainOutcome),
+    reviewDisabled: chatBlockedForRecovery || chatStreaming || Boolean(uncertainOutcome),
     pendingPreview,
     previewFresh: isPreviewFreshForCart,
     onRetry: () => void refreshCart(),
@@ -404,6 +405,7 @@ function AppShellInner({ onNewConversation }: AppShellProps) {
             context={{
               openCartDrawer: () => setCartDrawerOpen(true),
               onRecoveryBlockChange: setChatBlockedForRecovery,
+              onStreamingChange: setChatStreaming,
             }}
           />
         </main>
