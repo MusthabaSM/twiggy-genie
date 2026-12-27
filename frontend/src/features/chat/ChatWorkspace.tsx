@@ -1400,6 +1400,7 @@ export function ChatWorkspace({
   const speechScope = JSON.stringify([profile?.user_id, routeConversationId, resetSignal]);
   const playback = useReadAloud(speechScope, speechLocale);
   const voiceDisabled = !routeConversationReady || isStreaming;
+  const [dictating, setDictating] = useState(false);
   const latestDraft = useRef(composerValue);
   useEffect(() => {
     latestDraft.current = composerValue;
@@ -1571,13 +1572,14 @@ export function ChatWorkspace({
                         !hideProseForError && (
                           <button
                             type="button"
+                            disabled={dictating}
                             onClick={() => playback.read(msg.id, summaryText)}
                             aria-label={
                               playback.speaking === msg.id
                                 ? 'Stop reading response'
                                 : 'Read response aloud'
                             }
-                            className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-subtle hover:text-ink"
+                            className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-subtle hover:text-ink disabled:opacity-45"
                           >
                             {playback.speaking === msg.id ? (
                               <VolumeX size={16} aria-hidden="true" />
@@ -1807,7 +1809,10 @@ export function ChatWorkspace({
           value={composerValue}
           isStreaming={isStreaming}
           disabled={!routeConversationReady}
-          onChange={onComposerChange}
+          onChange={(next) => {
+            latestDraft.current = next;
+            onComposerChange(next);
+          }}
           onSubmit={() => void sendMessage(composerValue)}
           onStop={handleStop}
           voiceControls={
@@ -1818,6 +1823,7 @@ export function ChatWorkspace({
                 locale={speechLocale}
                 disabled={voiceDisabled}
                 onStart={playback.stop}
+                onRecordingChange={setDictating}
                 onTranscript={(transcript) => {
                   const current = latestDraft.current;
                   const combined = current ? current.trimEnd() + ' ' + transcript : transcript;

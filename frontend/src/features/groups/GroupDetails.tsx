@@ -233,6 +233,10 @@ export function GroupDetails({
           )}
           <ul className="grid gap-2 sm:grid-cols-2">
             {menu?.map((dish) => {
+              const variants = menu.filter((item) => item.name === dish.name);
+              const needsCode = variants.filter((item) => item.price === dish.price).length > 1;
+              const variant = variants.length > 1 ? ' at ' + formatInr(dish.price) : '';
+              const label = dish.name + variant + (needsCode ? ' (' + dish.dish_id + ')' : '');
               const quantity =
                 mine?.items.find((entry) => entry.dish_id === dish.dish_id)?.quantity ?? 0;
               const blocked = dish.blocked_reasons.length > 0;
@@ -246,6 +250,7 @@ export function GroupDetails({
                     <p className="text-xs text-ink-secondary">
                       {formatInr(dish.price)} ·{' '}
                       {dish.jain_friendly ? 'Jain-friendly' : dish.veg_type}
+                      {needsCode && ' · ' + dish.dish_id}
                     </p>
                     {dish.allergens.length > 0 && (
                       <p className="text-xs text-ink-muted">
@@ -264,7 +269,7 @@ export function GroupDetails({
                     <Button
                       variant="secondary"
                       size="sm"
-                      aria-label={'Remove one ' + dish.name}
+                      aria-label={'Remove one ' + label}
                       disabled={!quantity || working}
                       onClick={() => onAdjust(dish.dish_id, quantity - 1)}
                     >
@@ -279,7 +284,7 @@ export function GroupDetails({
                     <Button
                       variant="secondary"
                       size="sm"
-                      aria-label={'Add one ' + dish.name}
+                      aria-label={'Add one ' + label}
                       disabled={blocked || quantity >= 50 || working || Boolean(menuError)}
                       onClick={() => onAdjust(dish.dish_id, quantity + 1)}
                     >

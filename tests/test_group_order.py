@@ -16,7 +16,7 @@ from test_order_concurrency import commerce_pg as commerce_pg
 from app.core.config import settings
 from app.db import session as db_session
 from app.main import create_app
-from app.models import Cart, Dish, User
+from app.models import Cart, CartItem, Dish, User
 from app.models.group_order import SharedOrder
 from app.services.auth import rate_limiter
 from app.services.seed import seed_database
@@ -309,7 +309,7 @@ def test_price_change_requires_new_review(lab):
 
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
-def test_0005_upgrade_preserves_existing_cart(request, tmp_path, dialect):
+def test_0005_upgrade_preserves_existing_cart(request, tmp_path, monkeypatch, dialect):
     if dialect == "postgresql":
         pg = request.getfixturevalue("commerce_pg")
         with pg.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
@@ -319,15 +319,37 @@ def test_0005_upgrade_preserves_existing_cart(request, tmp_path, dialect):
         engine = create_engine(f"sqlite:///{(tmp_path / 'upgrade.db').as_posix()}")
     try:
         migrate(engine, "0004_chat_request_idempotency")
+        with Session(engine) as db:
+            seed_database(db)
+        assert db_session.check_database_readiness(engine) == (False, "schema_missing")
         with Session(engine) as db, db.begin():
             owner = User(is_eval=True)
             db.add(owner)
             db.flush()
-            cart = Cart(user_id=owner.id, constraint_budget=Decimal("299.99"))
+            cart = Cart(
+                user_id=owner.id,
+                restaurant_id="R085",
+                constraint_budget=Decimal("299.99"),
+            )
             db.add(cart)
             db.flush()
             cart_id, cart_version = cart.id, cart.version
+            db.add(CartItem(cart_id=cart_id, dish_id=DOSA, restaurant_id="R085", quantity=1))
+
+        def legacy_readiness():
+            with monkeypatch.context() as patch:
+                patch.setattr(db_session, "REQUIRED_GROUP_TABLES", frozenset())
+                patch.setattr(
+                    db_session,
+                    "COMPATIBLE_ALEMBIC_REVISIONS",
+                    frozenset({"0004_chat_request_idempotency"}),
+                )
+                return db_session.check_database_readiness(engine)
+
+        assert legacy_readiness() == (True, None)
         migrate(engine)
+        assert legacy_readiness() == (False, "migration_incompatible")
+        assert db_session.check_database_readiness(engine) == (True, None)
         assert {"shared_orders", "shared_order_members", "shared_order_lines"} <= set(
             inspect(engine).get_table_names()
         )
@@ -337,6 +359,7 @@ def test_0005_upgrade_preserves_existing_cart(request, tmp_path, dialect):
             )
             cart = db.get(Cart, cart_id)
             assert cart.version == cart_version and cart.constraint_budget == Decimal("299.99")
+            assert db.get(CartItem, (cart_id, DOSA)).quantity == 1
             assert db.scalar(select(SharedOrder.id).limit(1)) is None
     finally:
         engine.dispose()

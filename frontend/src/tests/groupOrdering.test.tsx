@@ -109,6 +109,14 @@ it('uses the latest revision for a guest quantity change and offers whole-line r
           blocked_reasons: [],
         },
         {
+          dish_id: 'D2115',
+          name: 'Dosa',
+          price: '409.00',
+          veg_type: 'veg',
+          allergens: [],
+          blocked_reasons: [],
+        },
+        {
           dish_id: 'D2121',
           name: 'Chicken',
           price: '409.00',
@@ -129,8 +137,9 @@ it('uses the latest revision for a guest quantity change and offers whole-line r
   });
   vi.stubGlobal('fetch', fetchMock);
   open('/groups/' + base.id);
-  fireEvent.click(await screen.findByRole('button', { name: 'Add one Dosa' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Add one Dosa at ₹272' }));
   expect(screen.getByRole('button', { name: 'Add one Chicken' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Add one Dosa at ₹409' })).toBeInTheDocument();
   fireEvent.click(await screen.findByRole('button', { name: 'Remove selection Dosa' }));
   await waitFor(() =>
     expect(screen.queryByRole('button', { name: 'Remove selection Dosa' })).toBeNull(),

@@ -14,7 +14,12 @@ The host reviews that total and confirms **Import reviewed selections**. This cl
 
 ## Persistence and deployment
 
-Run Alembic through `0005_group_ordering` before starting this build. The migration adds `shared_orders`, `shared_order_members` and `shared_order_lines` to revision `0004_chat_request_idempotency`. It leaves previous table data in place. Revision 0005 and the three tables are part of readiness. The forward-only migration follows the existing policy. The previous build's readiness check recognizes 0004, so plan the schema and application rollout together when considering a rollback.
+Run Alembic through `0005_group_ordering` before starting this build. The migration adds `shared_orders`, `shared_order_members` and `shared_order_lines` to revision `0004_chat_request_idempotency`. It leaves previous table data in place. Revision 0005 and the three tables are part of readiness. The forward-only migration follows the existing policy. The recorded production build (01f1fae) recognizes only 0004. Its readiness check rejects 0005, and this build requires the three group tables and revision 0005.
+
+1. Rehearse the new build and 0005 against a disposable copy at 0004 with populated catalogue and cart data. Verify readiness, a group import and ordinary checkout.
+2. Before a future authorized production rollout, take a database recovery snapshot. Keep the current service on 0004 until a coordinated cutover. Pause writes during the production migration and build switch because the two readiness checks have no schema revision in common.
+3. Run the 0005 upgrade, switch traffic to the new build, then verify /ready reports compatible schema and a ready catalogue and configuration before resuming traffic.
+4. For application-only rollback on a 0005 database, prepare and verify a rollback build that accepts 0005 and checks the legacy tables. Otherwise a coordinated database restore is needed to run the exact old build. Preserve post-cutover writes when planning recovery.
 
 Mutations are short database transactions. A conditional revision update serializes group changes. Import acquires the group write lock and then the host cart lock, checks the pinned cart revision, revalidates prices and restrictions and writes the combined cart once before marking the group imported in the same transaction. Concurrent or duplicate imports cannot apply again. Frontend polling runs while viewing the group, and stale writes prompt a refresh and a new review. A group is durable across serverless instances. Group actions use the authenticated REST API and leave the existing MCP tool interfaces intact.
 

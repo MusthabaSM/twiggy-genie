@@ -21,12 +21,14 @@ export function VoiceInput({
   scope,
   onTranscript,
   onStart,
+  onRecordingChange,
 }: {
   locale: SpeechLocale;
   disabled: boolean;
   scope: string;
   onTranscript: (text: string) => void;
   onStart: () => void;
+  onRecordingChange?: (recording: boolean) => void;
 }) {
   const [status, setStatus] = useState<Status>('idle');
   const active = useRef<Recognition | null>(null);
@@ -46,8 +48,33 @@ export function VoiceInput({
     [scope, locale, disabled],
   );
 
+  const recording = status === 'starting' || status === 'listening' || status === 'stopping';
+
+  useEffect(() => {
+    onRecordingChange?.(recording);
+    return () => onRecordingChange?.(false);
+  }, [onRecordingChange, recording]);
+
+  useEffect(() => {
+    if (status !== 'stopping') return;
+    const timeout = window.setTimeout(() => {
+      const recognition = active.current;
+      active.current = null;
+      recognition?.abort();
+      setStatus('idle');
+    }, 2500);
+    return () => window.clearTimeout(timeout);
+  }, [status]);
+
   function toggle() {
     if (active.current) {
+      if (status === 'starting') {
+        const pending = active.current;
+        active.current = null;
+        pending.abort();
+        setStatus('idle');
+        return;
+      }
       setStatus('stopping');
       try {
         active.current.stop();
@@ -115,7 +142,6 @@ export function VoiceInput({
       );
     }
   }
-  const recording = status === 'starting' || status === 'listening' || status === 'stopping';
   return (
     <div className="flex min-w-0 items-center gap-2">
       <button

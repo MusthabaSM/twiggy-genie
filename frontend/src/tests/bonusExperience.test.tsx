@@ -34,6 +34,7 @@ function latestRecognition() {
 afterEach(() => {
   MockRecognition.instances = [];
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe('bonus experience', () => {
@@ -108,6 +109,38 @@ describe('bonus experience', () => {
       results: [{ isFinal: true, 0: { transcript: 'stale' } }],
     });
     expect(props.onTranscript).not.toHaveBeenCalled();
+  });
+
+  it('cancels a pending microphone prompt and recovers from a missing end event', () => {
+    vi.useFakeTimers();
+    class SlowRecognition extends MockRecognition {
+      start = vi.fn();
+    }
+    vi.stubGlobal('SpeechRecognition', SlowRecognition);
+    const transcript = vi.fn();
+    const recording = vi.fn();
+    render(
+      <VoiceInput
+        scope="c"
+        locale="en-IN"
+        onStart={() => {}}
+        disabled={false}
+        onTranscript={transcript}
+        onRecordingChange={recording}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Start dictation' }));
+    expect(recording).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop dictation' }));
+    expect(latestRecognition().abort).toHaveBeenCalled();
+    expect(recording).toHaveBeenLastCalledWith(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Start dictation' }));
+    act(() => latestRecognition().onstart?.());
+    fireEvent.click(screen.getByRole('button', { name: 'Stop dictation' }));
+    act(() => vi.advanceTimersByTime(2500));
+    expect(screen.getByRole('button', { name: 'Start dictation' })).toBeEnabled();
+    expect(recording).toHaveBeenLastCalledWith(false);
+    expect(transcript).not.toHaveBeenCalled();
   });
 
   it('reads only after activation, selects the locale and stops on navigation', () => {
