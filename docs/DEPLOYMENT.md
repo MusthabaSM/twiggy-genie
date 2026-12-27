@@ -1,7 +1,7 @@
 # Twiggy Genie — Vercel Deployment Guide
 
-**Status:** Backend production live at `https://twiggy-genie-seven-delta.vercel.app` (`main` @ `066a5a7`, Neon `production` branch `br-rough-fog-bi42g6xm` at `0002_checkout_context`). Isolated **Preview** deployed on `feature/genie-agent` (`84b53a6`) at `https://twiggy-genie-git-feature-genie-agent-musthafa-sm-s-projects.vercel.app` backed by Neon `qa-preview` (`br-shy-cloud-biq6nsd0`, parent `br-odd-morning-bizz7i5o`, schema **`0004_chat_request_idempotency`**), with separate frontend project `twiggy-genie-web` (`https://twiggy-genie-web-snowy.vercel.app`) pointed at the backend preview. **Production promotion awaits owner GO** — see Section 22 for the verified ordered rollout procedure.
-**Last Verified:** 2026-12-27 (Phase 5E.2-B deployed preview verification; historical Phase 2C notes below preserved for audit context).
+**Status:** **LIVE IN PRODUCTION** (`main` @ `01f1fae`, schema **`0004_chat_request_idempotency`** on both Neon `development` `br-odd-morning-bizz7i5o` and `production` `br-rough-fog-bi42g6xm`; backend `https://twiggy-genie-seven-delta.vercel.app`, region `bom1`; frontend `twiggy-genie-web` `https://twiggy-genie-web-snowy.vercel.app`). Preview remains isolated & SSO-protected on Neon `qa-preview` (`br-shy-cloud-biq6nsd0`, retained until Phase 6 eval completes). Zero-compute backups: `backup-dev-0002-20261227` (`br-tiny-butterfly-biymie8h`), `backup-prod-0002-20261227` (`br-small-darkness-biazs4tk`).
+**Last Verified:** 2026-12-27 (Phase 5E.2-C production rollout & public acceptance; historical notes below preserved for audit context).
 
 > **Important:** Nothing in this guide claims guaranteed free hosting or guaranteed uptime. Verify your Vercel plan limits and Neon compute/storage quotas directly in each provider's dashboard before committing to keep the submission online through **31 January 2027**.
 

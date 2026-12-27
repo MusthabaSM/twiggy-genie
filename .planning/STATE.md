@@ -1,12 +1,12 @@
 ---
 gsd_state_version: '1.0'
-status: phase_5e1_r3_verified_ready_for_preview
+status: phase_5e2c_production_live_ready_for_phase_6_eval
 progress:
   total_phases: 10
-  completed_phases: 8
+  completed_phases: 9
   total_plans: 21
   completed_plans: 21
-  percent: 98
+  percent: 99
 ---
 
 # Project State
@@ -16,16 +16,16 @@ progress:
 See: `.planning/PROJECT.md` (updated 2026-12-24)
 
 **Core value:** Deterministic server-side enforcement of auth, diet, allergen, budget, confirmation, and approval guardrails across one `/mcp` contract used by both external clients and Genie.
-**Current focus:** Production backend is **live & MCP read-only smoke-verified** at `https://twiggy-genie-seven-delta.vercel.app` (`0002_checkout_context`, `8/8` typed MCP tools, `4/4` Bengaluru benchmark query); Phase 5 planning complete on `feature/genie-agent` (`05-01`..`05-05`).
+**Current focus:** Full stack **live in production** (`main` @ `01f1fae`): backend `https://twiggy-genie-seven-delta.vercel.app` (`bom1`, `/mcp`), frontend `https://twiggy-genie-web-snowy.vercel.app`, Neon `development` & `production` at `0004_chat_request_idempotency`. Ready for Phase 6 live M6 evaluation & final competition submission.
 
 ## Current Position
 
-Phase: 5 of 7 (Genie Agent, SSE Streaming & React UI — 5A–5C.5 Checkpointed, 5D.1–5D.4 Verified Locally)
-Plan: 10 of 10 executed locally (`05-01`..`05-03`, `05-06` committed at `36d05b1`; `05-04A`..`05-04E` & `05-05` uncommitted local)
-Status: Phase 5E.1-R3 complete & locally verified on `feature/genie-agent` (`36d05b1`, uncommitted); controlled preview **ready**; **HOLD** production promotion pending preview smoke, live Gemini re-check & Phase 6 live evals (not committed/pushed/merged/deployed; shared Neon untouched at `0002_checkout_context`)
-Last activity: 2026-12-26 — Phase 5E.1-R3 completed from Codex handover (`596/596` backend, `2× 61/61` default parallel frontend, `CO_PW=0` cross-origin E2E, CodeRabbit #4 `9/10` fixed + `1` verified, `docs/PHASE_5E1_R3_REMEDIATION.md`)
+Phase: 6 of 7 (Live Production Evaluation & Submission Readiness)
+Plan: Phase 5E.2-A/B/C complete and merged to `main` @ `01f1fae`
+Status: **LIVE IN PRODUCTION** — `S5_MCP_EXIT=0` (zero bypass, `8/8` MCP tools, guardrails, isolation, ₹2,000 dual-token approval), public incognito browser `S5_PW_EXIT=0` (signup → onboarding → `/profile` reload → logout/login → real Gemini SSE chat → `Add` → live cart sync → checkout preview → `Confirm order · ₹272` → `/orders/:id` reload → mobile `390×844`). Only Phase 6 live M6 evaluation, GUI MCP transcript, and submission remain.
+Last activity: 2026-12-27 — Phase 5E.2-C conditional production rollout complete (Neon backups + `dev`/`prod` `0002 → 0004`, Vercel prod env separation, FF merge `01f1fae`, `twiggy-genie` + `twiggy-genie-web` live, public acceptance verified)
 
-Progress: [█████████▌] 95% (Phases 0–4 merged on `main` at `066a5a7`; 5A–5C.5 checkpointed at `36d05b1`; 5D.1–5D.4 verified locally uncommitted; live re-check, Neon `0003`+`0004`, Vercel & 5E–7 remaining)
+Progress: [█████████▉] 99% (Phases 0–5 live in production; Phase 6 live M6 evaluation & submission remaining)
 
 ## Performance Metrics
 
