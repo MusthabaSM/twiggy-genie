@@ -13,6 +13,7 @@ import {
   RefreshCw,
   ShoppingBag,
   SlidersHorizontal,
+  Users,
 } from 'lucide-react';
 import { listChatSessionsApi } from '../../lib/api/chat';
 import { TwiggyWordmark } from '../brand/TwiggyBrand';
@@ -257,6 +258,15 @@ function AppShellInner({ onNewConversation }: AppShellProps) {
           >
             <ReceiptText className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
             {!isCompact && <span>My orders</span>}
+          </NavLink>
+          <NavLink
+            to="/groups"
+            onClick={() => closeOnNav && setNavDrawerOpen(false)}
+            className={navLinkClass}
+            title={isCompact ? 'Group orders' : undefined}
+          >
+            <Users className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+            {!isCompact && <span>Group orders</span>}
           </NavLink>
           <NavLink
             to="/profile"

@@ -18,6 +18,7 @@ from app.db.session import (
     EXPECTED_CATALOGUE_COUNTS,
     REQUIRED_CHAT_TABLES,
     REQUIRED_COMMERCE_TABLES,
+    REQUIRED_GROUP_TABLES,
     check_database_readiness,
     create_db_engine,
     get_db,
@@ -139,7 +140,7 @@ def test_check_database_readiness_detects_empty_partial_and_complete_catalogue()
 
         # Add non-catalogue commerce tables but omit alembic_version
         with test_engine.begin() as conn:
-            for table in REQUIRED_COMMERCE_TABLES:
+            for table in REQUIRED_COMMERCE_TABLES | REQUIRED_GROUP_TABLES:
                 conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
         ready, reason = check_database_readiness(test_engine)
         assert (ready, reason) == (False, "migration_incompatible")
@@ -260,6 +261,7 @@ def test_ready_endpoint_wires_check_config_true_in_production(
                 set(EXPECTED_CATALOGUE_COUNTS)
                 | set(REQUIRED_COMMERCE_TABLES)
                 | set(REQUIRED_CHAT_TABLES)
+                | set(REQUIRED_GROUP_TABLES)
             ):
                 conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
             conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL)"))

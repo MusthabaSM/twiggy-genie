@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, defer
@@ -27,16 +28,21 @@ class Constraints:
 
 def current_constraints(db: Session, user: AuthenticatedUser, options: Restrictions) -> Constraints:
     """Resolve persisted restrictions again after any wait for the cart lock."""
+    return current_constraints_for_user(db, user.user_id, options)
+
+
+def current_constraints_for_user(db: Session, user_id: UUID, options: Restrictions) -> Constraints:
+    """Only call after the owning service verifies authority over this account."""
     profile = db.scalar(
         select(UserProfile)
-        .where(UserProfile.user_id == user.user_id)
+        .where(UserProfile.user_id == user_id)
         .execution_options(populate_existing=True)
         .with_for_update(read=True)
     )
     if profile is None:
         raise AuthenticationError()
     allergens = db.scalars(
-        select(UserAllergen.allergen_code).where(UserAllergen.user_id == user.user_id)
+        select(UserAllergen.allergen_code).where(UserAllergen.user_id == user_id)
     ).all()
     policy = DietaryPolicy.combine(
         profile.diet, allergens, diet=options.diet, exclude=options.exclude_allergens

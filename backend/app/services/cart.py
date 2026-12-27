@@ -24,6 +24,7 @@ from app.services.eta import cart_eta_minutes
 from app.services.menu import (
     Constraints,
     current_constraints,
+    current_constraints_for_user,
     delivery_info,
     dietary_issues,
     dish_tags,
@@ -397,6 +398,47 @@ def _persist(
             )
     db.flush()
     return cart
+
+
+def validate_shared_selection(
+    db: Session, cart: Cart, shop: Restaurant, counts: dict[str, int], dishes: dict[str, Dish]
+) -> CartSnapshot:
+    """Project a full group basket using the host's live cart restrictions."""
+    if any(not 1 <= qty <= MAX_QUANTITY for qty in counts.values()):
+        raise AppError(code="INVALID_QUANTITY", message="Quantity is outside the integer range.")
+    order = load_cart_order_constraints(cart)
+    rules = current_constraints_for_user(
+        db,
+        cart.user_id,
+        Restrictions(
+            budget=order.budget, diet=order.diet, exclude_allergens=order.exclude_allergens
+        ),
+    )
+    snapshot = _snapshot(db, cart, shop, counts, dishes, rules, order)
+    validate_cart(snapshot)
+    return snapshot
+
+
+def import_shared_selection(
+    db: Session,
+    host: AuthenticatedUser,
+    cart: Cart,
+    shop: Restaurant,
+    counts: dict[str, int],
+    dishes: dict[str, Dish],
+) -> CartSnapshot:
+    """Replace the locked, verified host basket once. No checkout runs here."""
+    snapshot = validate_shared_selection(db, cart, shop, counts, dishes)
+    _persist(
+        db,
+        host,
+        cart,
+        load_cart_lines(db, cart),
+        counts,
+        shop.id,
+        snapshot.order_constraints,
+    )
+    return snapshot.model_copy(update={"version": cart.version})
 
 
 def clear_cart_after_checkout(

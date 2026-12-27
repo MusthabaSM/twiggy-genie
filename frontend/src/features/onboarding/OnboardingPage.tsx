@@ -4,6 +4,7 @@ import { TwiggyWordmark } from '../../components/brand/TwiggyBrand';
 import { Button } from '../../components/ui/Button';
 import { useToast } from '../../components/feedback/ToastProvider';
 import { useAuth } from '../auth/AuthContext';
+import { pendingInvitation } from '../groups/invitation';
 import { PreferencesForm } from '../profile/PreferencesForm';
 
 export function OnboardingPage() {
@@ -15,7 +16,7 @@ export function OnboardingPage() {
 
   const handleSkip = () => {
     completeOnboarding();
-    navigate('/', { replace: true });
+    navigate(pendingInvitation() ? '/groups/join' : '/', { replace: true });
   };
 
   return (
@@ -59,7 +60,7 @@ export function OnboardingPage() {
             onSaved={() => {
               completeOnboarding();
               notify('Preferences saved to your profile.', 'success');
-              navigate('/', { replace: true });
+              navigate(pendingInvitation() ? '/groups/join' : '/', { replace: true });
             }}
           />
         </m.div>
