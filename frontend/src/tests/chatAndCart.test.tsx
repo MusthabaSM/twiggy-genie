@@ -251,6 +251,89 @@ describe('Phase 5D.2 streaming chat, recommendations, tool activity & cart sync'
     );
   });
 
+  it.each([true, false])(
+    'keeps search cards only when verified options carry forward (%s)',
+    async (retained) => {
+      const user = userEvent.setup();
+      window.sessionStorage.setItem('twiggy_genie_bearer_token', 'tok-1');
+      const prior: SearchStructuredData = {
+        kind: 'search_results',
+        city: 'Bengaluru',
+        used_city_fallback: true,
+        effective_budget: '300.00',
+        quantity: 1,
+        total: 1,
+        has_more: false,
+        restaurants: [
+          {
+            id: 'R007',
+            name: 'Dosa Junction 7',
+            city: 'Bengaluru',
+            cuisine: 'South Indian',
+            rating: '3.8',
+            is_open: true,
+            eta_minutes: 19,
+            delivery_fee: '0.00',
+            matching_dish_count: 1,
+            matching_dishes: [
+              {
+                id: 'D0003',
+                name: 'Masala Dosa',
+                price: '180.00',
+                rating: '4.6',
+                veg_type: 'veg',
+                jain_friendly: false,
+                spice_level: 4,
+                allergens: ['dairy'],
+                prep_minutes: 10,
+                eta_minutes: 19,
+                estimated_total: '180.00',
+              },
+            ],
+          },
+        ],
+      };
+      const result = (seq: number, structured_data?: SearchStructuredData) =>
+        frame(seq, 'tool_call_result', {
+          tool_call_id: 'search-' + seq,
+          tool_name: 'search_restaurants',
+          latency_ms: 10,
+          sanitized_summary: {},
+          truncated: false,
+          structured_data,
+        });
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/profile')) return Response.json(makeProfile());
+        if (url.endsWith('/api/cart'))
+          return Response.json(makeCart({ items: [], is_empty: true }));
+        if (url.endsWith('/api/chat/stream')) {
+          return sseResponse([
+            frame(0, 'message_start', { state: 'IDLE', is_new_conversation: true }),
+            result(1, prior),
+            result(2, retained ? undefined : { ...prior, restaurants: [], total: 0, quantity: 2 }),
+            frame(3, 'text_delta', { text: 'The second search returned no matches.' }),
+            frame(4, 'done', {
+              state: 'AWAITING_CLARIFICATION',
+              total_latency_ms: 20,
+              tool_calls_count: 2,
+            }),
+          ]);
+        }
+        if (url.includes('/api/chat/sessions')) {
+          return Response.json({ sessions: [], total: 0, limit: 15, offset: 0, has_more: false });
+        }
+        throw new Error('Unexpected URL: ' + url);
+      });
+
+      renderApp();
+      expect(await screen.findByText(/your conversations will appear here\./i)).toBeInTheDocument();
+      await user.type(screen.getByLabelText(/describe what you want to eat/i), 'Find food{Enter}');
+      expect(await screen.findByText('The second search returned no matches.')).toBeInTheDocument();
+      expect(Boolean(screen.queryByText('Dosa Junction 7'))).toBe(retained);
+    },
+  );
+
   it('streams SSE response, ignores stale cart version, and reconciles on REQUEST_OUTCOME_UNCERTAIN without replay', async () => {
     const user = userEvent.setup();
     window.sessionStorage.setItem('twiggy_genie_bearer_token', 'tok-1');

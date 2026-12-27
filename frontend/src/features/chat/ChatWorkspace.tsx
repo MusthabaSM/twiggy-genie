@@ -934,8 +934,15 @@ export function ChatWorkspace({
                     }
                   : t,
               );
-              const nextRecs = ev.structured_data
-                ? [...(m.recommendations ?? []), ev.structured_data]
+              const result = ev.structured_data;
+              const priorRecs = m.recommendations ?? [];
+              const nextRecs = result
+                ? [
+                    ...(result.kind === 'search_results' && result.restaurants.length === 0
+                      ? priorRecs.filter((entry) => entry.kind !== 'search_results')
+                      : priorRecs),
+                    result,
+                  ]
                 : m.recommendations;
               // Clear only the resolved tool's error so unrelated tool failures stay visible.
               const prevErrors = getMessageErrors(m);

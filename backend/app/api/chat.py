@@ -100,13 +100,13 @@ def get_chat_heartbeat_seconds() -> float:
 
 def _authenticate_short_session(
     authorization: str | None,
-) -> tuple[UUID, Any, str]:
+) -> tuple[UUID, Any, str, tuple[str, ...]]:
     """Verify bearer token in a short standalone DB session and return detached scalars."""
     raw_token = extract_bearer_token(authorization)
     with db_session.SessionLocal() as db:
         try:
             auth_user = authenticate_access_token(raw_token, db)
-            return auth_user.user_id, auth_user.default_budget, raw_token
+            return auth_user.user_id, auth_user.default_budget, raw_token, auth_user.allergens
         finally:
             db.rollback()
 
@@ -172,6 +172,7 @@ async def _run_turn_producer(
     approval_action: Any,
     profile_budget: Any,
     request_id: str | None,
+    profile_allergens: tuple[str, ...] = (),
     store: SqlAlchemyConversationStore | None = None,
     client_request_id: str | None = None,
     request_hash: str | None = None,
@@ -247,6 +248,7 @@ async def _run_turn_producer(
             conversation_id=conversation_id,
             approval_action=approval_action,
             profile_budget=profile_budget,
+            **({"profile_allergens": profile_allergens} if profile_allergens else {}),
             on_before_mutation=_mark_mutating if (client_request_id and request_hash) else None,
             on_before_place_order=(
                 _record_place_order_attempt if (client_request_id and request_hash) else None
@@ -438,7 +440,7 @@ async def stream_chat(
     provider_factory: Callable[[], ProviderHandle] = Depends(get_chat_provider_factory),  # noqa: B008
     heartbeat_seconds: float = Depends(get_chat_heartbeat_seconds),  # noqa: B008
 ) -> StreamingResponse:
-    user_id, default_budget, raw_token = await anyio.to_thread.run_sync(
+    user_id, default_budget, raw_token, profile_allergens = await anyio.to_thread.run_sync(
         _authenticate_short_session, authorization
     )
     vault = vault_factory()
@@ -560,6 +562,7 @@ async def stream_chat(
             conversation_id=payload.conversation_id,
             approval_action=payload.approval_action,
             profile_budget=default_budget,
+            profile_allergens=profile_allergens,
             request_id=request_id,
             client_request_id=client_req_id,
             request_hash=req_hash,
@@ -617,7 +620,7 @@ def list_chat_sessions(
     offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     store: SqlAlchemyConversationStore = Depends(get_chat_store),  # noqa: B008
 ) -> ChatSessionListResponse:
-    user_id, _, _ = _authenticate_short_session(authorization)
+    user_id, _, _, _ = _authenticate_short_session(authorization)
     data = store.list_sessions_page(user_id=user_id, limit=limit, offset=offset)
     return ChatSessionListResponse.model_validate(data)
 
@@ -635,7 +638,7 @@ def get_chat_session(
     messages_offset: Annotated[int, Query(ge=0, le=100000)] = 0,
     store: SqlAlchemyConversationStore = Depends(get_chat_store),  # noqa: B008
 ) -> ChatSessionDetailResponse:
-    user_id, _, _ = _authenticate_short_session(authorization)
+    user_id, _, _, _ = _authenticate_short_session(authorization)
     data = store.get_session_detail_safe(
         user_id=user_id,
         conversation_id=conversation_id,
@@ -660,7 +663,7 @@ def get_checkout_status(
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     store: SqlAlchemyConversationStore = Depends(get_chat_store),  # noqa: B008
 ) -> CheckoutStatusResponse:
-    user_id, _, _ = _authenticate_short_session(authorization)
+    user_id, _, _, _ = _authenticate_short_session(authorization)
     data = store.resolve_checkout_status(
         user_id=user_id,
         client_request_id=client_request_id,
@@ -683,7 +686,7 @@ def list_chat_messages(
     offset: Annotated[int, Query(ge=0, le=100000)] = 0,
     store: SqlAlchemyConversationStore = Depends(get_chat_store),  # noqa: B008
 ) -> ChatMessagePageResponse:
-    user_id, _, _ = _authenticate_short_session(authorization)
+    user_id, _, _, _ = _authenticate_short_session(authorization)
     data = store.list_messages_page(
         user_id=user_id,
         conversation_id=conversation_id,

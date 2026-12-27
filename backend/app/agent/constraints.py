@@ -356,7 +356,8 @@ def extract_constraints(text: str) -> ExtractedConstraints:
     # Quantity phrases (never capture currency-prefixed budget values or time/distance units).
     qty_m = re.search(
         r"\b(?:make\s+it|(?:change|update|set)\s+(?:the\s+)?quantity\s+to|"
-        r"set\s+it\s+to|add|want|order|quantity(?:\s+to|\s+of)?)\s+"
+        r"set\s+it\s+to|add|want|order|(?:can|could|may)\s+i\s+(?:get|have)|"
+        r"get\s+me|bring\s+me|i(?:\s+would|['’]d)\s+like|quantity(?:\s+to|\s+of)?)\s+"
         r"(?!(?:₹|rs\.?|inr)\s*\d)"
         r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
         r"(?!\s*(?:min(?:ute)?s?|hrs?|hours?|secs?|seconds?|km|₹|rs\.?|inr))"

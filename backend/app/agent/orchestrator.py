@@ -90,6 +90,15 @@ from app.agent.providers.base import (
     ProviderToolCalls,
     ProviderToolResult,
 )
+from app.agent.search_intent import (
+    accepts_alternatives,
+    dish_words,
+    matches_dish,
+    named_dish,
+    narrows_query,
+    restrict_result,
+    search_scope,
+)
 from app.agent.state import (
     ApprovalAction,
     ApprovalVaultProtocol,
@@ -247,11 +256,8 @@ def _active_filter_parts(
     constraints: dict[str, Any],
     *,
     cuisine: str | None = None,
-    quantity: int | None = None,
 ) -> list[str]:
     parts: list[str] = []
-    if quantity is not None and quantity > 1:
-        parts.append(f"{quantity} portions")
     if cuisine:
         parts.append(f"cuisine {cuisine}")
     if constraints.get("city"):
@@ -261,8 +267,6 @@ def _active_filter_parts(
     excl = list(constraints.get("exclude_allergens") or [])
     if excl:
         parts.append("excluding " + ", ".join(str(a) for a in excl))
-    if constraints.get("budget") not in (None, ""):
-        parts.append(f"budget ₹{constraints['budget']}")
     if constraints.get("max_eta_minutes") is not None:
         parts.append(f"max ETA {constraints['max_eta_minutes']} min")
     if constraints.get("min_spice_level") is not None:
@@ -275,15 +279,34 @@ def _active_filter_parts(
 def _format_empty_search_message(
     constraints: dict[str, Any],
     *,
-    cuisine: str | None = None,
-    quantity: int | None = None,
+    cuisine: str | None,
+    exact_dish: str | None,
+    quantity: int,
+    effective_budget: str | None,
+    allergen_note: str,
 ) -> str:
-    """Build an honest empty-search explanation naming active filters and asking how to proceed."""
-    parts = _active_filter_parts(constraints, cuisine=cuisine, quantity=quantity)
-    summary = f" ({', '.join(parts)})" if parts else ""
+    parts = _active_filter_parts(constraints, cuisine=cuisine)
+    filters = f" ({', '.join(parts)})" if parts else ""
+    portions = f" for {quantity} portions" if quantity > 1 else ""
+    budget = f" within your ₹{Decimal(effective_budget):.2f} budget" if effective_budget else ""
+    subject = f"No open options for {exact_dish}" if exact_dish else "No open options"
+    if exact_dish:
+        prompt = "Would you like me to look for alternatives with the same constraints?"
+    elif quantity > 1 and budget:
+        prompt = "Would you like to check a smaller quantity?"
+    else:
+        prompt = "Would you like to adjust your budget, quantity, cuisine, or other preferences?"
+    return f"{subject} matched your filters{portions}{budget}{filters}.{allergen_note} {prompt}"
+
+
+def _allergen_filter_note(exclusions: list[str], saved: tuple[str, ...]) -> str:
+    if not exclusions:
+        return ""
+    labels = ", ".join(code.replace("_", " ") for code in exclusions)
+    source = "saved" if set(exclusions).issubset(saved) else "active"
     return (
-        f"No open options matched all of your active constraints{summary}. "
-        "Would you like to adjust your budget, quantity, cuisine, or other preferences?"
+        f" Your {source} allergen exclusions include {labels}, so this search excludes "
+        "dishes with those catalogue tags."
     )
 
 
@@ -1166,10 +1189,7 @@ def _build_search_summary_text(structured: dict[str, Any]) -> str:
     is_bounded = bool(structured.get("has_more")) or total_kitchens > rest_count
 
     if dish_count == 0:
-        return (
-            "I checked open kitchens in your area, and no dishes matched all of your active "
-            "preferences right now. Try adjusting your budget, spice level, or delivery window."
-        )
+        return "No dishes matched this search."
 
     noun_opt = "option" if dish_count == 1 else "options"
     noun_kit = "open kitchen" if rest_count == 1 else "open kitchens"
@@ -1464,6 +1484,7 @@ class GenieOrchestrator:
         conversation_id: UUID | None = None,
         approval_action: ApprovalAction | None = None,
         profile_budget: Decimal | None = None,
+        profile_allergens: tuple[str, ...] = (),
         on_before_mutation: Callable[[], Awaitable[None]] | None = None,
         on_before_place_order: Callable[[UUID, UUID, str], Awaitable[None]] | None = None,
     ) -> AsyncIterator[AgentEvent]:
@@ -1536,6 +1557,7 @@ class GenieOrchestrator:
         last_cart_version = snapshot.last_cart_version
         constraints = dict(snapshot.constraints)
         display_context = dict(snapshot.display_context)
+        previous_alternative_search = display_context.pop("alternative_search", None)
         pending_clarification: dict[str, Any] | None = None
         pending_approval = snapshot.pending_approval
         new_messages: list[tuple[MessageRole, str, dict[str, Any] | None]] = []
@@ -3081,6 +3103,24 @@ class GenieOrchestrator:
                     else None
                 )
 
+                alternative_search = (
+                    previous_alternative_search
+                    if snapshot.state == "AWAITING_CLARIFICATION"
+                    and accepts_alternatives(cleaned_message)
+                    else None
+                )
+                exact_dish = (
+                    named_dish(cleaned_message, cuisine=delta.cuisine)
+                    if alternative_search is None
+                    else None
+                )
+                allergen_exclusions = sorted(
+                    set(profile_allergens) | set(constraints.get("exclude_allergens") or ())
+                )
+                relevant_allergens = _conflicting_allergens_in_message(
+                    cleaned_message, {"exclude_allergens": allergen_exclusions}
+                )
+
                 # Step E: LLM-driven multi-step tool loop (place_order strictly withheld!).
                 all_tools = await mcp.list_tools()
                 exposed_tools = [t for t in all_tools if t.name in LLM_EXPOSED_MCP_TOOLS]
@@ -3091,6 +3131,9 @@ class GenieOrchestrator:
                 )
                 perms = classify_turn_permissions(cleaned_message)
                 search_only = perms.is_search_only
+                hold_unverified_search = bool(
+                    exact_dish or alternative_search is not None or search_only and search_turn_qty
+                )
                 preview_only = perms.is_preview_request
                 resolved_dish_id: str | None = None
                 resolved_restaurant_id: str | None = None
@@ -3131,6 +3174,9 @@ class GenieOrchestrator:
                 applied_lines: set[str] = set()
                 assistant_chunks: list[str] = []
                 last_options: list[dict[str, Any]] | None = None
+                last_search: dict[str, Any] | None = None
+                last_search_args: dict[str, Any] | None = None
+                retained_options = False
                 last_cart_data: dict[str, Any] | None = None
                 last_menu_items: list[dict[str, Any]] | None = None
                 last_track_data: dict[str, Any] | None = None
@@ -3232,7 +3278,7 @@ class GenieOrchestrator:
                                     step_texts.append(ev.text)
                                     # Stream safe prose incrementally; hold & verify claim-bearing
                                     # sentences pre-tool, and buffer full step prose post-tool.
-                                    if not seen_factual_tool:
+                                    if not seen_factual_tool and not hold_unverified_search:
                                         for safe_chunk in pre_guard.feed(ev.text):
                                             assistant_chunks.append(safe_chunk)
                                             yield TextDeltaEvent(
@@ -3289,7 +3335,7 @@ class GenieOrchestrator:
                             tool_calls_failed=tool_calls_fail,
                         )
 
-                    if not seen_factual_tool:
+                    if not seen_factual_tool and not hold_unverified_search:
                         for safe_tail in pre_guard.flush():
                             assistant_chunks.append(safe_tail)
                             yield TextDeltaEvent(
@@ -3300,7 +3346,14 @@ class GenieOrchestrator:
                             )
 
                     if not step_calls:
-                        if seen_factual_tool and step_texts:
+                        if (
+                            seen_factual_tool
+                            and step_texts
+                            and not (
+                                last_options is not None
+                                and (not last_options or relevant_allergens or retained_options)
+                            )
+                        ):
                             candidate_text = "".join(step_texts)
                             if not _prose_contradicts_verified_facts(
                                 candidate_text,
@@ -3322,7 +3375,7 @@ class GenieOrchestrator:
                                 )
                         elif (
                             not seen_factual_tool
-                            and pre_guard.suppressed
+                            and (pre_guard.suppressed or hold_unverified_search)
                             and not "".join(assistant_chunks).strip()
                         ):
                             assistant_chunks.append(_UNVERIFIED_PRE_TOOL_FALLBACK)
@@ -3351,9 +3404,18 @@ class GenieOrchestrator:
                             raise ProviderTimeoutError(
                                 "Turn deadline reached during tool execution."
                             )
-                        if call.name not in exposed_names:
+                        if (
+                            call.name not in exposed_names
+                            or alternative_search is not None
+                            and call.name != "search_restaurants"
+                            or exact_dish
+                            and call.name == "get_menu"
+                            and not last_options
+                        ):
                             err_msg = (
-                                "Order placement requires explicit user approval via preview."
+                                "Search for the requested dish before browsing menus."
+                                if exact_dish and call.name == "get_menu"
+                                else "Order placement requires explicit user approval via preview."
                                 if call.name == "place_order"
                                 else f"Tool '{call.name}' is not permitted."
                             )
@@ -3460,6 +3522,12 @@ class GenieOrchestrator:
                             continue
 
                         args = dict(call.arguments or {})
+                        if call.name == "search_restaurants":
+                            if exact_dish:
+                                args["query"] = dish_words(exact_dish)
+                                args["offset"] = 0
+                            elif alternative_search is not None:
+                                args = alternative_search.copy()
                         if call.name == "preview_order" and "delivery_address" in args:
                             proposed_addr = str(args.get("delivery_address") or "").strip()
                             explicit_addr = extract_explicit_delivery_address(cleaned_message)
@@ -3530,6 +3598,18 @@ class GenieOrchestrator:
                             denied_code = None
                             arg_did_norm = str(args.get("dish_id") or "").upper()
                             rep_did_norm = str(args.get("replace_dish_id") or "").upper()
+                            if (
+                                auth_ok
+                                and exact_dish
+                                and args.get("mode") in {"increment", "set", "replace"}
+                                and not any(
+                                    o.get("dish_id") == arg_did_norm
+                                    and matches_dish(exact_dish, o.get("dish_name") or "")
+                                    for o in (prev_opts if last_options is None else last_options)
+                                )
+                            ):
+                                auth_ok = False
+                                auth_err = "Verify the requested dish before modifying the cart."
                             if arg_did_norm and arg_did_norm in applied_lines:
                                 auth_ok, auth_err = False, "This change was already applied."
                             if auth_ok and replacing:
@@ -3850,8 +3930,24 @@ class GenieOrchestrator:
                                         f"your {max_eta_int}-minute delivery deadline."
                                     )
                         structured_data: dict[str, Any] | None = None
-                        if call.name == "search_restaurants":
-                            structured_data = _project_search_structured_data(raw_for_ui)
+                        search_view = None
+                        if call.name == "search_restaurants" and isinstance(raw_for_ui, dict):
+                            if exact_dish:
+                                raw_for_ui = restrict_result(raw_for_ui, exact_dish)
+                            search_view = build_llm_safe_search_view(raw_for_ui)
+                            retained_options = (
+                                not search_view["options"]
+                                and bool(last_options)
+                                and last_search is not None
+                                and last_search_args is not None
+                                and last_search.get("city") == raw_for_ui.get("city")
+                                and last_search.get("effective_budget")
+                                == raw_for_ui.get("effective_budget")
+                                and search_scope(last_search_args) == search_scope(args)
+                                and narrows_query(last_search_args.get("query"), args.get("query"))
+                            )
+                            if not retained_options:
+                                structured_data = _project_search_structured_data(raw_for_ui)
                             if (
                                 structured_data is not None
                                 and isinstance(raw_for_ui, dict)
@@ -3867,6 +3963,12 @@ class GenieOrchestrator:
                                     f"{base_sum} {menu_eta_filtered_note}".strip()
                                 )
                         if structured_data is not None:
+                            if search_view is not None and not search_view["options"]:
+                                ui_recommendations = [
+                                    rec
+                                    for rec in ui_recommendations
+                                    if rec.get("kind") != "search_results"
+                                ]
                             ui_recommendations.append(structured_data)
                             if len(ui_recommendations) > 4:
                                 del ui_recommendations[:-4]
@@ -3883,9 +3985,14 @@ class GenieOrchestrator:
                         )
 
                         # Handle tool-specific state updates & secret isolation.
-                        if call.name == "search_restaurants" and res.data:
+                        if search_view is not None:
                             seen_factual_tool = True
-                            view = build_llm_safe_search_view(res.data)
+                            if retained_options:
+                                completed_cleanly = True
+                                break
+                            last_search = raw_for_ui
+                            last_search_args = args.copy()
+                            view = search_view
                             last_options = view["options"]
                             display_context = {
                                 "options": last_options,
@@ -3912,6 +4019,27 @@ class GenieOrchestrator:
                             state = (
                                 "AWAITING_SELECTION" if last_options else "AWAITING_CLARIFICATION"
                             )
+                            if exact_dish and not last_options:
+                                display_context["alternative_search"] = {
+                                    **{
+                                        key: value
+                                        for key, value in args.items()
+                                        if key not in {"query", "offset", "limit"}
+                                    },
+                                    "budget": raw_for_ui.get("effective_budget"),
+                                    "quantity": raw_for_ui.get("quantity"),
+                                }
+                                completed_cleanly = True
+                                break
+                            if (
+                                not last_options
+                                and search_turn_qty is not None
+                                and search_turn_qty > 1
+                                and raw_for_ui.get("effective_budget") is not None
+                                and not raw_for_ui.get("total")
+                            ):
+                                completed_cleanly = True
+                                break
                             tool_results.append(
                                 ProviderToolResult(
                                     call_id=call.call_id,
@@ -4101,7 +4229,7 @@ class GenieOrchestrator:
                                 )
                             )
 
-                    if terminate_for_preview:
+                    if terminate_for_preview or completed_cleanly:
                         break
                     messages.append(ProviderMessage(role="tool", tool_results=tuple(tool_results)))
 
@@ -4116,71 +4244,36 @@ class GenieOrchestrator:
                 conversational_summary: str | None = final_text or None
                 # Append deterministic factual lines when search ran (guarantees exact IDs,
                 # restaurant_rating vs dish_rating, and duplicate dish names — Issues B & C).
-                if last_options is not None and not pending_approval:
-                    conflicting_alg = _conflicting_allergens_in_message(
-                        cleaned_message, constraints
+                if last_options is not None and (
+                    not pending_approval or exact_dish and not last_options
+                ):
+                    alg_note = _allergen_filter_note(
+                        relevant_allergens if last_options else allergen_exclusions,
+                        profile_allergens,
                     )
                     if not last_options:
-                        empty_msg = _format_empty_search_message(
-                            constraints,
-                            cuisine=delta.cuisine,
-                            quantity=search_turn_qty,
-                        )
-                        if not final_text:
-                            yield TextDeltaEvent(
-                                conversation_id=snapshot.id,
-                                turn_id=turn_id,
-                                seq=next_seq(),
-                                text=empty_msg,
-                            )
-                            final_text = empty_msg
-                            conversational_summary = empty_msg
+                        result = last_search or {}
+                        if result.get("total") and not exact_dish:
+                            empty_msg = "There are no results on this page. Try an earlier page."
                         else:
-                            extra_notes: list[str] = []
-                            if (
-                                search_turn_qty is not None
-                                and search_turn_qty > 1
-                                and str(search_turn_qty) not in final_text
-                            ):
-                                parts = _active_filter_parts(
-                                    constraints,
-                                    cuisine=delta.cuisine,
-                                    quantity=search_turn_qty,
-                                )
-                                extra_notes.append(f" Active filters: {', '.join(parts)}.")
-                            if conflicting_alg and not any(
-                                a in final_text.lower() for a in conflicting_alg
-                            ):
-                                alg_lbl = ", ".join(conflicting_alg)
-                                extra_notes.append(
-                                    f" Excluded by your allergen profile: {alg_lbl}."
-                                )
-                            if "?" not in final_text:
-                                extra_notes.append(
-                                    " Would you like to adjust your budget, quantity, cuisine, "
-                                    "or other preferences?"
-                                )
-                            if extra_notes:
-                                suffix_empty = "".join(extra_notes)
-                                yield TextDeltaEvent(
-                                    conversation_id=snapshot.id,
-                                    turn_id=turn_id,
-                                    seq=next_seq(),
-                                    text=suffix_empty,
-                                )
-                                final_text += suffix_empty
-                    else:
-                        alg_note = ""
-                        if conflicting_alg and (
-                            not any(a in final_text.lower() for a in conflicting_alg)
-                            or "instead" not in final_text.lower()
-                            and "alternativ" not in final_text.lower()
-                        ):
-                            alg_lbl = ", ".join(conflicting_alg)
-                            alg_note = (
-                                f"\n\nNote: your active allergen exclusions include {alg_lbl}, "
-                                "so these are compatible alternatives instead."
+                            empty_msg = _format_empty_search_message(
+                                constraints,
+                                cuisine=(last_search_args or {}).get("cuisine"),
+                                exact_dish=exact_dish,
+                                quantity=result.get("quantity") or 1,
+                                effective_budget=result.get("effective_budget"),
+                                allergen_note=alg_note,
                             )
+                        separator = "\n\n" if final_text else ""
+                        yield TextDeltaEvent(
+                            conversation_id=snapshot.id,
+                            turn_id=turn_id,
+                            seq=next_seq(),
+                            text=separator + empty_msg,
+                        )
+                        final_text += separator + empty_msg
+                        conversational_summary = empty_msg
+                    else:
                         rec_summary = next(
                             (
                                 str(r["summary_text"])
@@ -4193,11 +4286,23 @@ class GenieOrchestrator:
                             r"\[(?:D\d{4}|R\d{3})\]|\b(?:D\d{4}|R\d{3})\b", conversational_summary
                         ):
                             conversational_summary = rec_summary
+                        if retained_options:
+                            conversational_summary = (
+                                "The narrower search returned no matches. These earlier options "
+                                "still match your active filters."
+                            )
+                        verification_note = (
+                            (conversational_summary if retained_options else "") or ""
+                        ) + alg_note
+                        if alg_note:
+                            conversational_summary = (conversational_summary or "") + alg_note
                         factual_block = render_options_deterministically(last_options)
-                        if not final_text:
+                        if not final_text or verification_note:
+                            prefix = f"{verification_note.strip()}\n\n" if verification_note else ""
                             block_with_prompt = (
-                                factual_block
-                                + alg_note
+                                ("\n\n" if final_text else "")
+                                + prefix
+                                + factual_block
                                 + "\n\nWhich of these options would you like to add to your cart?"
                             )
                             yield TextDeltaEvent(
@@ -4206,13 +4311,13 @@ class GenieOrchestrator:
                                 seq=next_seq(),
                                 text=block_with_prompt,
                             )
-                            final_text = block_with_prompt
+                            final_text += block_with_prompt
                         elif any(
                             str(o["dish_id"]) not in final_text
                             or str(o["restaurant_rating"]) not in final_text
                             for o in last_options[:10]
                         ):
-                            suffix = "\n\nVerified options:\n" + factual_block + alg_note
+                            suffix = "\n\nVerified options:\n" + factual_block
                             if "?" not in final_text:
                                 suffix += (
                                     "\n\nWhich of these options would you like to add to your cart?"
@@ -4224,11 +4329,9 @@ class GenieOrchestrator:
                                 text=suffix,
                             )
                             final_text += suffix
-                        elif alg_note or "?" not in final_text:
-                            sel_prompt = alg_note + (
+                        elif "?" not in final_text:
+                            sel_prompt = (
                                 "\n\nWhich of these options would you like to add to your cart?"
-                                if "?" not in final_text
-                                else ""
                             )
                             yield TextDeltaEvent(
                                 conversation_id=snapshot.id,
