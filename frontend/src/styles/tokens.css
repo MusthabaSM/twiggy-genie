@@ -78,6 +78,12 @@ body {
   outline-offset: 2px;
 }
 
+/* Inner chat textarea delegates its visible focus border to the rounded composer wrapper. */
+#genie-composer:focus,
+#genie-composer:focus-visible {
+  outline: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

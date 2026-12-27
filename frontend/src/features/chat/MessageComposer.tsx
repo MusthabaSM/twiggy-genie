@@ -36,7 +36,9 @@ export function MessageComposer({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    const nextHeight = Math.min(el.scrollHeight, 168);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 168 ? 'auto' : 'hidden';
   }, [value, textareaRef]);
 
   const trimmedLength = value.trim().length;
@@ -66,7 +68,14 @@ export function MessageComposer({
         </div>
       )}
 
-      <div className="rounded-[20px] border border-border-strong bg-surface p-2.5 shadow-[var(--shadow-composer)] transition-colors focus-within:border-brand-500">
+      <div
+        className={cn(
+          'rounded-[20px] border bg-surface p-2.5 shadow-[var(--shadow-composer)] transition-colors',
+          isOverLimit
+            ? 'border-danger focus-within:border-danger'
+            : 'border-border-strong focus-within:border-brand-500',
+        )}
+      >
         <label htmlFor="genie-composer" className="sr-only">
           Describe what you want to eat
         </label>
@@ -82,7 +91,7 @@ export function MessageComposer({
             placeholder={placeholder}
             aria-invalid={isOverLimit || undefined}
             aria-describedby={isOverLimit ? 'genie-composer-limit' : undefined}
-            className="max-h-[168px] min-h-[44px] flex-1 resize-none bg-transparent px-2.5 py-2.5 text-[14.5px] leading-snug text-ink placeholder:text-stone-400 focus:outline-none disabled:opacity-60 sm:text-[15px] sm:leading-relaxed"
+            className="max-h-[168px] min-h-[44px] flex-1 resize-none overflow-hidden bg-transparent px-2.5 py-2.5 text-[14.5px] leading-snug text-ink placeholder:text-stone-400 focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-[15px] sm:leading-relaxed"
           />
           {isStreaming && onStop ? (
             <button
