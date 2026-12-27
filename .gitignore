@@ -72,3 +72,7 @@ temp/
 
 # Evaluation run artifacts containing transient local outputs (commit curated summaries in docs/)
 evals/raw/
+
+# Local CLI link state (never commit)
+.neon
+.vercel/
