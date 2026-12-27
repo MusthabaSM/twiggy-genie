@@ -43,7 +43,10 @@ REQUIRED_CHAT_TABLES: frozenset[str] = frozenset(
     }
 )
 
-COMPATIBLE_ALEMBIC_REVISIONS: frozenset[str] = frozenset({"0004_chat_request_idempotency"})
+REQUIRED_GROUP_TABLES: frozenset[str] = frozenset(
+    {"shared_orders", "shared_order_members", "shared_order_lines"}
+)
+COMPATIBLE_ALEMBIC_REVISIONS: frozenset[str] = frozenset({"0005_group_ordering"})
 
 
 def create_db_engine(
@@ -161,6 +164,7 @@ def check_database_readiness(
                 set(EXPECTED_CATALOGUE_COUNTS)
                 | set(REQUIRED_COMMERCE_TABLES)
                 | set(REQUIRED_CHAT_TABLES)
+                | set(REQUIRED_GROUP_TABLES)
             )
             if not required_tables.issubset(existing_tables):
                 return (False, "schema_missing")

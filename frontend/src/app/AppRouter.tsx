@@ -8,6 +8,13 @@ import { useAuth } from '../features/auth/AuthContext';
 import { ProtectedRoute, PublicOnlyRoute } from '../features/auth/ProtectedRoute';
 import { CartProvider } from '../features/cart/CartContext';
 
+const GroupWorkspace = lazy(() =>
+  import('../features/groups/GroupWorkspace').then((m) => ({ default: m.GroupWorkspace })),
+);
+const JoinGroupPage = lazy(() =>
+  import('../features/groups/JoinGroupPage').then((m) => ({ default: m.JoinGroupPage })),
+);
+
 const ChatWorkspace = lazy(() =>
   import('../features/chat/ChatWorkspace').then((m) => ({ default: m.ChatWorkspace })),
 );
@@ -66,6 +73,7 @@ export function AppRoutes() {
     <Suspense fallback={<AppSplash label="Loading Twiggy Genie…" />}>
       <ToastRouteWatcher />
       <Routes>
+        <Route path="/groups/join" element={<JoinGroupPage />} />
         <Route
           path="/login"
           element={
@@ -119,6 +127,7 @@ export function AppRoutes() {
               />
             }
           />
+          <Route path="/groups/:groupId?" element={<GroupWorkspace key={currentIdentity} />} />
           <Route path="/profile" element={<ProfilePage />} />
           <Route path="/orders" element={<OrdersPage />} />
           <Route path="/orders/:orderId" element={<OrderDetailPage />} />

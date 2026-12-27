@@ -60,7 +60,9 @@ AGENT_TABLES = {
 
 
 def test_shared_metadata_and_session():
-    expected_tables = TABLES | AGENT_TABLES
+    expected_tables = (
+        TABLES | AGENT_TABLES | {"shared_orders", "shared_order_members", "shared_order_lines"}
+    )
     configure_mappers()
     assert {mapper.local_table.name for mapper in Base.registry.mappers} == expected_tables
     assert set(Base.metadata.tables) == expected_tables

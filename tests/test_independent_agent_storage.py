@@ -43,12 +43,15 @@ def test_upgrade_existing_sqlite_and_postgres(commerce_pg, tmp_path):
                 "tool_audit_logs",
                 "llm_quota_buckets",
                 "chat_request_idempotency",
+                "shared_orders",
+                "shared_order_members",
+                "shared_order_lines",
             }
             with engine.connect() as conn:
                 assert conn.scalar(select(User.id)) == key
                 assert (
                     conn.scalar(text("select version_num from alembic_version"))
-                    == "0004_chat_request_idempotency"
+                    == "0005_group_ordering"
                 )
         finally:
             engine.dispose()

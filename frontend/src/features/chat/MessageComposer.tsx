@@ -13,6 +13,7 @@ interface MessageComposerProps {
   disabled?: boolean;
   statusNotice?: string | null;
   placeholder?: string;
+  voiceControls?: React.ReactNode;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
@@ -26,6 +27,7 @@ export function MessageComposer({
   statusNotice,
   placeholder = 'Ask for spicy veg under ₹300…',
   inputRef,
+  voiceControls,
 }: MessageComposerProps) {
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef ?? internalRef;
@@ -116,6 +118,8 @@ export function MessageComposer({
             </button>
           )}
         </div>
+
+        {voiceControls}
 
         {isOverLimit && (
           <p

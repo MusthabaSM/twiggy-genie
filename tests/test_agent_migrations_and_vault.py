@@ -64,7 +64,7 @@ def test_migration_0003_sqlite_upgrade_and_check(tmp_path) -> None:
     chk = _run_alembic(url, "check")
     assert chk.returncode == 0, chk.stdout + chk.stderr
     cur = _run_alembic(url, "current")
-    assert "0004_chat_request_idempotency" in cur.stdout
+    assert "0005_group_ordering" in cur.stdout
 
     eng = create_engine(url)
     try:
@@ -88,7 +88,7 @@ def test_migration_0003_postgres_upgrade_and_check(commerce_pg) -> None:
     chk = _run_alembic(url, "check")
     assert chk.returncode == 0, chk.stdout + chk.stderr
     cur = _run_alembic(url, "current")
-    assert "0004_chat_request_idempotency" in cur.stdout
+    assert "0005_group_ordering" in cur.stdout
 
     eng = commerce_pg
     tables = set(inspect(eng).get_table_names())

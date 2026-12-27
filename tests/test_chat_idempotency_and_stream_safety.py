@@ -135,10 +135,8 @@ def test_migration_0004_sqlite_and_postgres_upgrade_and_forward_only(commerce_pg
             uid = uuid4()
             with eng.begin() as conn:
                 conn.execute(User.__table__.insert().values(id=uid, is_eval=True))
-            up_head = _run_alembic(url, "upgrade", "head")
+            up_head = _run_alembic(url, "upgrade", "0004_chat_request_idempotency")
             assert up_head.returncode == 0, up_head.stderr
-            chk = _run_alembic(url, "check")
-            assert chk.returncode == 0, chk.stdout + chk.stderr
             cur = _run_alembic(url, "current")
             assert "0004_chat_request_idempotency" in cur.stdout
             assert "chat_request_idempotency" in set(inspect(eng).get_table_names())
@@ -149,6 +147,9 @@ def test_migration_0004_sqlite_and_postgres_upgrade_and_forward_only(commerce_pg
             assert "migration failed (runtimeerror)" in (down.stderr + down.stdout).lower()
             cur_after = _run_alembic(url, "current")
             assert "0004_chat_request_idempotency" in cur_after.stdout
+            assert _run_alembic(url, "upgrade", "head").returncode == 0
+            chk = _run_alembic(url, "check")
+            assert chk.returncode == 0, chk.stdout + chk.stderr
         finally:
             eng.dispose()
 

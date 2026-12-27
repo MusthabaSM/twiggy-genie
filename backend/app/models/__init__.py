@@ -14,6 +14,7 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column as col
 
 from app.db.base import Base
+from app.models import group_order as group_order
 
 TIME = DateTime(timezone=True)
 MONEY = Numeric(14, 2)
